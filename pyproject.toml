@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "excel-merger"
+description = "离线 Excel 和 CSV 批量合并工具"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dynamic = ["version"]
+dependencies = ["openpyxl==3.1.5"]
+
+[project.optional-dependencies]
+build = ["pyinstaller==6.22.3"]
+
+[project.scripts]
+excel-merge = "excel_merger.cli:main"
+
+[tool.setuptools]
+packages = ["excel_merger"]
+
+[tool.setuptools.dynamic]
+version = {attr = "excel_merger.__version__"}

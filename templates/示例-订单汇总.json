@@ -1,0 +1,111 @@
+{
+  "profileName": "示例：订单汇总模板",
+  "source": {
+    "header_row": 1,
+    "data_start_row": null,
+    "skip_rows": [],
+    "sheets": "all",
+    "include_hidden_sheets": false,
+    "file_types": [
+      ".xlsx",
+      ".xlsm",
+      ".xls",
+      ".csv"
+    ]
+  },
+  "columns": [
+    {
+      "field": "订单号",
+      "match": [
+        "订单号"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "客户名称",
+      "match": [
+        "客户名称"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "下单日期",
+      "match": [
+        "下单日期"
+      ],
+      "type": "date",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "金额",
+      "match": [
+        "金额"
+      ],
+      "type": "number",
+      "required": false,
+      "decimals": 2,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "备注",
+      "match": [
+        "备注"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    }
+  ],
+  "dedupe": {
+    "enabled": false,
+    "keys": [
+      "订单号"
+    ],
+    "keep": "first"
+  },
+  "subtotal": {
+    "enabled": false,
+    "patterns": [
+      "合计",
+      "小计",
+      "总计",
+      "汇总"
+    ]
+  },
+  "trimText": true,
+  "dropEmptyRows": true,
+  "output": {
+    "file_name_template": "订单汇总_{yyyyMMdd_HHmmss}.xlsx",
+    "sheet_name": "汇总",
+    "add_source_columns": [
+      "来源文件名"
+    ],
+    "freeze_header": true,
+    "auto_filter": true,
+    "auto_fit_width": true,
+    "header_bold": true,
+    "header_fill": "DCE6F1",
+    "header_font_color": "1F3864",
+    "border_data": false,
+    "overwrite": false
+  }
+}

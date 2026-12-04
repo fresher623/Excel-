@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.bench/
+.formtest/
+.build/
+.buildtools/
+.dsh_sandbox_leftover/
+.dsh_sandbox_leftover2/
+
+# 程序运行时产物
+settings.json
+output/*.xlsx
+output/*.xlsm
+templates/_tmp_*.json
+
+# 打包产物
+dist/
+安装包/
+build/
+*.spec
+
+# 安装包构建中间产物
+installer/payload.zip
+installer/uninstall_stub.exe
+installer/*.exe
+*.log
+
+# 系统
+Thumbs.db
+desktop.ini

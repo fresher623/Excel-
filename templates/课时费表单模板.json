@@ -1,0 +1,250 @@
+﻿{
+  "profileName": "课时费表单模板",
+  "source": {
+    "header_row": 3,
+    "data_start_row": null,
+    "skip_rows": [],
+    "sheets": "all",
+    "include_hidden_sheets": false,
+    "stop_column": "序号",
+    "file_types": [
+      ".xlsx",
+      ".xlsm",
+      ".xls",
+      ".csv"
+    ]
+  },
+  "columns": [
+    {
+      "field": "序号",
+      "match": [
+        "序号",
+        "编号"
+      ],
+      "type": "int",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "姓名",
+      "match": [
+        "姓名"
+      ],
+      "type": "text",
+      "required": true,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "身份证号",
+      "match": [
+        "身份证号",
+        "身份证"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "职称",
+      "match": [
+        "职称"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "课时标准金额",
+      "match": [
+        "课时标准金额"
+      ],
+      "type": "number",
+      "required": false,
+      "decimals": 2,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "课时数",
+      "match": [
+        "课时数"
+      ],
+      "type": "number",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "实发金额",
+      "match": [
+        "实发金额"
+      ],
+      "type": "number",
+      "required": false,
+      "decimals": 2,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "代缴税金",
+      "match": [
+        "代缴税金"
+      ],
+      "type": "number",
+      "required": false,
+      "decimals": 2,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "应发金额",
+      "match": [
+        "应发金额"
+      ],
+      "type": "number",
+      "required": false,
+      "decimals": 2,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "银行账号",
+      "match": [
+        "银行账号",
+        "账号"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "所属银行",
+      "match": [
+        "所属银行",
+        "银行"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "项目名称",
+      "match": [
+        "项目名称"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "培训内容",
+      "match": [
+        "培训内容"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "培训时间",
+      "match": [
+        "培训时间"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "专家电话",
+      "match": [
+        "专家电话",
+        "电话"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    },
+    {
+      "field": "组织者",
+      "match": [
+        "组织者"
+      ],
+      "type": "text",
+      "required": false,
+      "decimals": null,
+      "date_format": "%Y-%m-%d",
+      "default": null,
+      "trim": true
+    }
+  ],
+  "dedupe": {
+    "enabled": false,
+    "keys": [
+      "姓名"
+    ],
+    "keep": "first"
+  },
+  "subtotal": {
+    "enabled": false,
+    "patterns": [
+      "合计",
+      "小计",
+      "总计",
+      "汇总"
+    ]
+  },
+  "trimText": true,
+  "dropEmptyRows": true,
+  "output": {
+    "file_name_template": "课时费汇总_{yyyyMMdd_HHmmss}.xlsx",
+    "sheet_name": "课时费汇总",
+    "add_source_columns": [
+      "来源文件名",
+      "来源工作表"
+    ],
+    "freeze_header": true,
+    "auto_filter": true,
+    "auto_fit_width": true,
+    "header_bold": true,
+    "header_fill": "DCE6F1",
+    "header_font_color": "1F3864",
+    "border_data": false,
+    "overwrite": false
+  }
+}
