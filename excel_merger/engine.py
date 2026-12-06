@@ -13,14 +13,19 @@ import re
 import threading
 import unicodedata
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
+from xml.parsers import expat
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ERROR_CODES
+from openpyxl.reader.excel import ExcelReader
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
+from openpyxl.styles.stylesheet import apply_stylesheet
+from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 from .profile import ColumnSpec, MergeProfile, column_letter
 
@@ -39,6 +44,9 @@ BLANK_TOKENS = {"", "-", "—", "--", "/", "N/A", "NA", "null", "NULL", "无数�
 
 SOURCE_COLUMN_CHOICES = ("来源文件名", "来源工作表", "来源路径", "合并时间")
 SUPPORTED_SUFFIXES = (".xlsx", ".xlsm", ".xls", ".csv")
+SOURCE_PREVIEW_ROWS = 30
+SOURCE_PREVIEW_COLUMNS = 48
+SOURCE_PREVIEW_METADATA_BYTES = 16 * 1024 * 1024
 
 LogFn = Callable[[str, str], None]            # (level, message)
 ProgressFn = Callable[[int, int, str], None]  # (done, total, current_name)
@@ -76,6 +84,8 @@ class CoercionStats:
 
     def __init__(self) -> None:
         self.failed: dict[str, int] = {}
+        self.adjustments = 0
+        self.examples: list[str] = []
 
     def add(self, field_name: str) -> None:
         self.failed[field_name] = self.failed.get(field_name, 0) + 1
@@ -188,11 +198,13 @@ def _to_bool(value: Any) -> bool | None:
     return None
 
 
-def coerce_value(value: Any, spec: ColumnSpec, stats: CoercionStats) -> Any:
+def coerce_value(value: Any, spec: ColumnSpec, stats: CoercionStats, *, trim: bool = True,
+                 round_integers: bool = False, location: str = "") -> Any:
     """把源单元格的值转成模板要求的类型，转不了就记一笔并给默认值。"""
     if isinstance(value, str):
-        value = unicodedata.normalize("NFKC", value)
-        if spec.trim:
+        if spec.type != "text" or spec.normalize_text:
+            value = unicodedata.normalize("NFKC", value)
+        if trim and spec.trim:
             value = value.strip().strip("\u3000").strip()
         if value in BLANK_TOKENS:
             value = None
@@ -205,16 +217,26 @@ def coerce_value(value: Any, spec: ColumnSpec, stats: CoercionStats) -> Any:
     if spec.type == "text":
         return _to_text(value)
 
-    if spec.type in ("number", "int"):
+    if spec.type in ("number", "int", "percent"):
         number = _to_number(value)
-        if number is None:
+        if number is None or not math.isfinite(number):
             stats.add(spec.field)
             return spec.default
         if spec.type == "int":
-            return int(round(number))
+            if number.is_integer():
+                return int(number)
+            converted = int(round(number)) if round_integers else number
+            stats.adjustments += 1
+            if len(stats.examples) < 3:
+                stats.examples.append(f"{location}「{spec.field}」{value} → {converted}")
+            return converted
         return round(number, spec.decimals) if spec.decimals is not None else number
 
     if spec.type == "date":
+        if spec.preserve_clock:
+            stamp = _to_datetime(value)
+            if stamp is not None and stamp.time() != dt.time():
+                return stamp
         result = _to_date(value)
         if result is None:
             stats.add(spec.field)
@@ -259,7 +281,8 @@ def _match_score(spec: ColumnSpec, header_norm: str) -> int:
         return 0
     best = 0
     for order, alias in enumerate(spec.match):
-        alias_norm = normalize_header(alias)
+        alias_norm = "".join(part if part in ("*", "?") else normalize_header(part)
+                             for part in re.split(r"([*?])", alias))
         if not alias_norm:
             continue
         if alias_norm == header_norm:
@@ -270,13 +293,11 @@ def _match_score(spec: ColumnSpec, header_norm: str) -> int:
             if re.fullmatch(pattern, header_norm):
                 best = max(best, 800 - order)
                 continue
-        if alias_norm in header_norm or header_norm in alias_norm:
-            best = max(best, 500 - order - abs(len(alias_norm) - len(header_norm)))
     return best
 
 
 def plan_columns(headers: Sequence[Any], profile: MergeProfile) -> list[ColumnPlan]:
-    """把模板列贪心分配到源表列：精确 > 通配 > 包含，一列只能用一次。"""
+    """按精确别名或显式通配符分配，每个源列只能用一次。"""
     norm_headers = [normalize_header(h) for h in headers]
     candidates: list[tuple[int, int, int]] = []
     for spec_index, spec in enumerate(profile.columns):
@@ -358,7 +379,12 @@ class SheetSource:
 
 
 def _select_sheets(workbook, rule) -> list[Any]:
-    names = [ws.title for ws in workbook.worksheets]
+    sheets = {ws.title: ws for ws in workbook.worksheets}
+    names = _sheet_names([(name, ws.sheet_state != "visible") for name, ws in sheets.items()], rule)
+    return [sheets[name] for name in names]
+
+
+def _sheet_names(available, rule):
     wanted = rule.sheets if rule.sheets not in (None, "") else "all"
     if wanted == "all":
         wanted = ["*"]
@@ -367,14 +393,120 @@ def _select_sheets(workbook, rule) -> list[Any]:
 
     selected = []
     for pattern in wanted:
-        for ws in workbook.worksheets:
-            if ws.sheet_state in ("hidden", "veryHidden") and not rule.include_hidden_sheets:
+        for name, hidden in available:
+            if hidden and not rule.include_hidden_sheets:
                 continue
-            if fnmatch.fnmatch(ws.title, str(pattern)) and ws not in selected:
-                selected.append(ws)
+            if fnmatch.fnmatch(name, str(pattern)) and name not in selected:
+                selected.append(name)
     if not selected:
-        raise MergeError(f"没有匹配的工作表（模板指定 {wanted}），文件里现有：{names}")
+        raise MergeError(f"没有匹配的工作表（模板指定 {wanted}），文件里现有：{[n for n, _ in available]}")
     return selected
+
+
+def _header_merges(workbook, sheet, first: int, last: int) -> list[tuple]:
+    """Read-only worksheets omit merge metadata. Stream the XML without retaining cells."""
+    ranges = []
+    parser = expat.ParserCreate(namespace_separator="}")
+
+    def start(name, attrs):
+        if name.rsplit("}", 1)[-1] == "mergeCell":
+            left, top, right, bottom = range_boundaries(attrs["ref"])
+            if first <= top <= last:
+                ranges.append((left, top, right, min(last, bottom)))
+
+    parser.StartElementHandler = start
+    with workbook._archive.open(sheet._worksheet_path) as stream:
+        parser.ParseFile(stream)
+    return ranges
+
+
+def _combine_header_rows(rows, rule, merges=None):
+    """Emit a single logical header at its starting row, keeping original data row numbers."""
+    if rule.header_depth == 1:
+        yield from rows
+        return
+    first = rule.header_row
+    last = first + rule.header_depth - 1
+    levels = []
+    for number, row in rows:
+        if first <= number <= last:
+            levels.append(list(row))
+            if number < last:
+                continue
+            width = max(map(len, levels))
+            for level in levels:
+                level.extend([None] * (width - len(level)))
+            if merges is None:  # CSV represents repeating parent labels with empty cells.
+                for level in levels[:-1]:
+                    parent = None
+                    for index, value in enumerate(level):
+                        if not is_blank(value):
+                            parent = value
+                        else:
+                            level[index] = parent
+            else:
+                for left, top, right, bottom in merges:
+                    if left > width:
+                        continue
+                    label = levels[top - first][left - 1]
+                    for level in levels[top - first:bottom - first + 1]:
+                        for col in range(left - 1, min(right, width)):
+                            level[col] = label
+            headers = []
+            for parts in zip(*levels):
+                labels = []
+                for part in parts:
+                    if not is_blank(part):
+                        label = _clean_header_name(part)
+                        if not labels or labels[-1] != label:
+                            labels.append(label)
+                headers.append(" / ".join(labels))
+            yield first, headers
+        else:
+            yield number, row
+    if levels and len(levels) < rule.header_depth:
+        raise MergeError(f"表头范围 {first}–{last} 超出工作表。")
+
+
+def _xls_spans(sheet, first, last):
+    return [(lo + 1, top + 1, hi, min(bottom, last)) for top, bottom, lo, hi in sheet.merged_cells
+            if first <= top + 1 <= last]
+
+
+def _xls_cell_value(cell, datemode, xlrd):
+    if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+        return None
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        return xlrd.xldate_as_datetime(cell.value, datemode)
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return bool(cell.value)
+    if cell.ctype == xlrd.XL_CELL_ERROR:
+        return xlrd.error_text_from_code.get(cell.value, "#VALUE!")
+    return cell.value
+
+
+def _open_xls(path, rule):
+    import xlrd
+
+    book = xlrd.open_workbook(str(path), formatting_info=True, on_demand=True)
+
+    def rows(sheet):
+        for index in range(sheet.nrows):
+            yield index + 1, [_xls_cell_value(cell, book.datemode, xlrd) for cell in sheet.row(index)]
+
+    try:
+        # Visibility is recorded in the BIFF directory; reading it does not load other worksheets.
+        available = [(name, visibility != 0) for name, visibility in
+                     zip(book.sheet_names(), book._sheet_visibility)]
+        sources = []
+        for name in _sheet_names(available, rule):
+            sheet = book.sheet_by_name(name)
+            spans = _xls_spans(sheet, rule.header_row, rule.header_row + rule.header_depth - 1)
+            sources.append(SheetSource(path, name, _combine_header_rows(rows(sheet), rule, spans)))
+        return sources, book.release_resources
+    except Exception:
+        book.release_resources()
+        raise
 
 
 def open_sources(path: Path, profile: MergeProfile, *, inspect_formulas: bool = False) -> tuple[list[SheetSource], Callable[[], None]]:
@@ -382,10 +514,11 @@ def open_sources(path: Path, profile: MergeProfile, *, inspect_formulas: bool = 
     suffix = path.suffix.lower()
 
     if suffix == ".csv":
-        return [SheetSource(path, "(CSV)", _iter_csv_rows(path))], lambda: None
+        rows = _combine_header_rows(_iter_csv_rows(path), profile.source)
+        return [SheetSource(path, "(CSV)", rows)], rows.close
 
     if suffix == ".xls":
-        raise MergeError("不支持 .xls 旧格式，请在 Excel 里另存为 .xlsx 后再合并")
+        return _open_xls(path, profile.source)
 
     if suffix not in (".xlsx", ".xlsm"):
         raise MergeError(f"不支持的文件类型：{suffix}")
@@ -417,10 +550,112 @@ def open_sources(path: Path, profile: MergeProfile, *, inspect_formulas: bool = 
             formula_book.close()
 
     sources = []
-    for ws in sheets:
-        missing: list[str] = []
-        sources.append(SheetSource(path, ws.title, rows_of(ws, missing), missing))
+    try:
+        for ws in sheets:
+            missing: list[str] = []
+            rule = profile.source
+            merges = (_header_merges(workbook, ws, rule.header_row, rule.header_row + rule.header_depth - 1)
+                      if rule.header_depth > 1 else [])
+            rows = _combine_header_rows(rows_of(ws, missing), rule, merges)
+            sources.append(SheetSource(path, ws.title, rows, missing))
+    except Exception:
+        close()
+        raise
     return sources, close
+
+
+@dataclass
+class SourcePreview:
+    sheets: tuple[str, ...]
+    sheet: str
+    rows: list[tuple[str, ...]]
+
+
+class _PreviewWorksheet(ReadOnlyWorksheet):
+    def _get_size(self):
+        # ReadOnlyWorksheet normally scans the whole worksheet if dimensions are missing.
+        # The preview already sets explicit row and column bounds.
+        pass
+
+
+def read_source_preview(path: Path, patterns: tuple[str, ...] = (), selected: str = "",
+                        include_hidden: bool = False) -> SourcePreview:
+    """Read the original top-left block of one worksheet, leaving merge rules unapplied."""
+    def choose(names):
+        if not names:
+            raise MergeError("该文件没有可预览的工作表。")
+        if selected in names:
+            return selected
+        for pattern in patterns:
+            for name in names:
+                if fnmatch.fnmatch(name, pattern):
+                    return name
+        return names[0]
+
+    def sample(rows):
+        display_rows = []
+        for row in islice(rows, SOURCE_PREVIEW_ROWS):
+            cells = []
+            for value in row[:SOURCE_PREVIEW_COLUMNS]:
+                if value is None:
+                    cells.append("")
+                    continue
+                text = str(value)
+                short = text[:160].replace("\r\n", " ↵ ").replace("\r", " ↵ ").replace("\n", " ↵ ")
+                cells.append(short + ("…" if len(text) > 160 else ""))
+            display_rows.append(tuple(cells))
+        return display_rows
+
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        rows = _iter_csv_rows(path)
+        try:
+            return SourcePreview(("(CSV)",), "(CSV)", sample(row for _, row in rows))
+        finally:
+            rows.close()
+    if suffix == ".xls":
+        import xlrd
+
+        if path.stat().st_size > SOURCE_PREVIEW_METADATA_BYTES:
+            raise MergeError("这个 .xls 文件超过 16 MB，已暂停原表预览以避免加载整个工作表。")
+        with xlrd.open_workbook(str(path), on_demand=True, ragged_rows=True) as book:
+            names = tuple(name for name, state in zip(book.sheet_names(), book._sheet_visibility)
+                          if include_hidden or state == 0)
+            name = choose(names)
+            sheet = book.sheet_by_name(name)
+            rows = ([_xls_cell_value(cell, book.datemode, xlrd)
+                     for cell in sheet.row_slice(i, 0, SOURCE_PREVIEW_COLUMNS)]
+                    for i in range(min(sheet.nrows, SOURCE_PREVIEW_ROWS)))
+            return SourcePreview(names, name, sample(rows))
+    if suffix not in (".xlsx", ".xlsm"):
+        raise MergeError(f"不支持预览这种文件：{suffix}")
+    reader = ExcelReader(path, read_only=True, data_only=True, keep_links=False)
+    try:
+        # Shared strings and styles are loaded even for a small range.
+        size = sum(info.file_size for info in reader.archive.infolist()
+                   if info.filename in ("xl/sharedStrings.xml", "xl/styles.xml"))
+        if size > SOURCE_PREVIEW_METADATA_BYTES:
+            raise MergeError("这个工作簿的共享文本或样式超过预览上限，已暂停原表预览。")
+        reader.read_manifest()
+        reader.read_workbook()
+        sheets = {sheet.name: rel.target for sheet, rel in reader.parser.find_sheets()
+                  if rel.Type.endswith("/worksheet") and rel.target in reader.valid_files
+                  and (include_hidden or sheet.state == "visible")}
+        names = tuple(sheets)
+        name = choose(names)
+        reader.read_strings()
+        apply_stylesheet(reader.archive, reader.wb)
+        sheet = _PreviewWorksheet(reader.wb, name, sheets[name], reader.shared_strings)
+        rows = sheet.iter_rows(max_row=SOURCE_PREVIEW_ROWS, max_col=SOURCE_PREVIEW_COLUMNS,
+                               values_only=True)
+        try:
+            display_rows = sample(rows)
+            width = max((i for row in display_rows for i, value in enumerate(row, 1) if value), default=0)
+            return SourcePreview(names, name, [row[:width] for row in display_rows])
+        finally:
+            rows.close()
+    finally:
+        reader.archive.close()
 
 
 def detect_headers(
@@ -501,7 +736,7 @@ def match_saved_profiles(
         for path, profile in matches:
             rule = profile.source
             sheets = rule.sheets
-            key = (rule.header_row, tuple(sheets) if isinstance(sheets, list) else sheets,
+            key = (rule.header_row, rule.header_depth, tuple(sheets) if isinstance(sheets, list) else sheets,
                    rule.include_hidden_sheets)
             if key not in header_cache:
                 try:
@@ -532,6 +767,7 @@ class FileStat:
     dropped_dup: int = 0
     unmatched: list[str] = field(default_factory=list)
     extra: list[str] = field(default_factory=list)
+    review: list[str] = field(default_factory=list)
     error: str = ""
 
     @property
@@ -656,6 +892,7 @@ def _merge_one_sheet(
     label = f"{source.path.name}／{source.sheet}"
     plans: list[ColumnPlan] | None = None
     stop_index: int | None = None
+    record_index: int | None = None
     started = len(result.rows)
     added_keys: list[tuple] = []
     replaced_rows: dict[int, list[Any]] = {}
@@ -684,7 +921,19 @@ def _merge_one_sheet(
                 _check_required(plans, row, rule.header_row, source.path.name)
                 _check_any_match(plans, row, rule.header_row)
                 _report_column_issues(plans, row, stat, label, log)
+                if stat.unmatched:
+                    stat.review.append("缺少列：" + "、".join(stat.unmatched))
+                if stat.extra and header_signature(row) != rule.header_signature:
+                    stat.review.append("未合并列：" + "、".join(stat.extra))
+                if stat.review:
+                    stat.review.insert(0, "已匹配：" + "、".join(
+                        f"{p.source_header}→{p.spec.field}" for p in plans if p.matched))
                 stop_index = _locate_stop_column(row, plans, rule.stop_column, label)
+                if rule.record_column:
+                    record_index = next((p.source_index for p in plans if p.matched and
+                                         p.spec.field == rule.record_column), None)
+                    if record_index is None:
+                        raise MergeError(f"{label}：没有找到记录筛选列「{rule.record_column}」")
                 continue
 
             if plans is None:
@@ -693,6 +942,13 @@ def _merge_one_sheet(
                 continue
 
             values = list(row) + [None] * max(0, len(plans) + 2 - len(row))
+            if record_index is not None:
+                key = values[record_index] if record_index < len(values) else None
+                if is_blank(key) or (rule.record_values and str(key).strip() not in rule.record_values):
+                    stat.dropped_empty += 1
+                    continue
+            if rule.require_formula_results and source.missing_formula_cache:
+                raise MergeError(f"{label}：第 {row_no} 行的公式缺少已保存的结果。请重新计算并保存源表。")
 
             # 数据结束判断：像"序号"这种列一旦不是数字，说明数据区结束（下面是合计/大写/签字）
             if stop_index is not None:
@@ -714,6 +970,8 @@ def _merge_one_sheet(
                     values[plan.source_index] if plan.matched and plan.source_index < len(values) else None,
                     plan.spec,
                     coercion,
+                    trim=profile.trim_text, round_integers=profile.round_integers,
+                    location=f"第 {row_no} 行" if plan.spec.type == "int" else "",
                 )
                 for plan in plans
             ]
@@ -733,6 +991,8 @@ def _merge_one_sheet(
                         if index < started:
                             replaced_rows.setdefault(index, result.rows[index])
                         result.rows[index] = merged
+                    if max_rows_per_file is not None and stat.rows_out + stat.dropped_dup >= max_rows_per_file:
+                        break
                     continue
                 seen[key] = len(result.rows)
                 added_keys.append(key)
@@ -764,6 +1024,13 @@ def _merge_one_sheet(
 
     for name, count in coercion.failed.items():
         result.coercion.failed[name] = result.coercion.failed.get(name, 0) + count
+    if coercion.adjustments:
+        action = "按设置取整" if profile.round_integers else "已保留小数"
+        note = f"整数列出现 {coercion.adjustments} 个小数，{action}。例：" + "；".join(coercion.examples)
+        stat.review.append(note)
+        log("warn", f"{label}：{note}")
+    if coercion.failed:
+        stat.review.append(f"类型转换失败，已填默认值：{coercion.summary()}")
     log("ok", f"✓ {label}：{stat.rows_out} 行入表")
     return stat
 
@@ -870,10 +1137,59 @@ def _clean_header_name(header: Any) -> str:
 
 
 def _looks_like_stop_header(header: Any) -> bool:
-    text = normalize_header(header)
+    text = normalize_header(str(header).split(" / ")[-1])
     if not text:
         return False
     return text.startswith("序号") or text in STOP_COLUMN_NAMES
+
+
+def suggest_grouped_header(path: Path, profile: MergeProfile) -> tuple[int, int] | None:
+    """Suggest consecutive group levels; a plain title spanning the sheet is excluded."""
+    from itertools import islice
+
+    raw = profile.clone()
+    raw.source.header_depth = 1
+    sources, close = open_sources(Path(path), raw)
+    try:
+        sheet_name = sources[0].sheet
+        rows = [list(row) for _, row in islice(sources[0].rows, 12)]
+    finally:
+        close()
+    first = None
+    spans = None
+    for i, (parent, child) in enumerate(zip(rows, rows[1:])):
+        parent_labels = [v for v in parent if not is_blank(v)]
+        child_labels = [v for v in child if not is_blank(v)]
+        # A group has a named anchor and an empty neighbour above a named child.
+        subdivision = any(is_blank(parent[j] if j < len(parent) else None)
+                          and not is_blank(child[j]) and any(not is_blank(v) for v in parent[:j])
+                          for j in range(1, len(child)))
+        possible_group = (len(parent_labels) >= 2 and len(child_labels) >= 2 and subdivision
+                          and all(isinstance(v, str) and _to_number(v) is None and not _looks_like_date(v)
+                                  for v in parent_labels + child_labels))
+        if possible_group and path.suffix.lower() != ".csv":
+            if spans is None and path.suffix.lower() == ".xls":
+                import xlrd
+                with xlrd.open_workbook(str(path), formatting_info=True, on_demand=True) as book:
+                    spans = _xls_spans(book.sheet_by_name(sheet_name), 1, len(rows))
+            if spans is None:
+                book = load_workbook(path, read_only=True)
+                try:
+                    spans = _header_merges(book, book[sheet_name], 1, len(rows))
+                finally:
+                    book.close()
+            possible_group = any(top == i + 1 and right > left
+                                 for left, top, right, _ in spans)
+        if possible_group:
+            if first is None:
+                first = i
+        elif first is not None:
+            return first + 1, i - first + 1
+        elif len(parent_labels) >= 2:
+            break  # do not mistake sparse records further down the table for a new header
+    if first is not None:
+        return first + 1, len(rows) - first
+    return None
 
 
 def header_candidates(
@@ -919,9 +1235,11 @@ def shared_header_candidates(
 
 def build_profile_from_files(
     paths: Sequence[str | Path],
-    header_row: int = 1,
+    header_row: int | None = None,
     sheet: Any = "all",
     guess_types: bool = True,
+    header_depth: int | None = None,
+    include_hidden_sheets: bool = False,
 ) -> MergeProfile:
     """从共同表头和各文件中的数据样本生成一份模板。
 
@@ -937,7 +1255,16 @@ def build_profile_from_files(
         raise MergeError("请先添加至少一个表格文件")
 
     path = Path(paths[0])
-    skeleton = MergeProfile(source=SourceRule(header_row=header_row, sheets=sheet))
+    if header_row is None and header_depth is None:
+        probe = MergeProfile(source=SourceRule(sheets=sheet, include_hidden_sheets=include_hidden_sheets))
+        header_row, header_depth = suggest_grouped_header(path, probe) or (1, 1)
+    header_row = 1 if header_row is None else header_row
+    header_depth = 1 if header_depth is None else header_depth
+    if header_depth < 1 or header_row < 1:
+        raise MergeError("表头起始行和行数必须大于零。")
+    rule = SourceRule(header_row=header_row, sheets=sheet, header_depth=header_depth,
+                      include_hidden_sheets=include_hidden_sheets)
+    skeleton = MergeProfile(source=rule)
 
     headers: list[Any] | None = None
     stop_index: int | None = None
@@ -945,48 +1272,49 @@ def build_profile_from_files(
     evidence: dict[int, set[str]] = {}
     for sample_path in map(Path, paths):
         sources, closer = open_sources(sample_path, skeleton)
-        sample: list[Sequence[Any]] = []
-        found_header = False
         try:
-            for row_no, row in sources[0].rows:
-                if row_no < header_row:
-                    continue
-                if row_no == header_row:
-                    found_header = True
-                    labels = [(index, normalize_header(value)) for index, value in enumerate(row)
-                              if not is_blank(value)]
-                    if not labels:
+            for source in sources:
+                sample: list[Sequence[Any]] = []
+                found_header = False
+                for row_no, row in source.rows:
+                    if row_no < header_row:
+                        continue
+                    if row_no == header_row:
+                        found_header = True
+                        labels = [(index, normalize_header(value)) for index, value in enumerate(row)
+                                  if not is_blank(value)]
+                        if not labels:
+                            break
+                        if headers is None:
+                            headers = list(row)
+                            signature = labels
+                            stop_index = next(
+                                (index for index, value in enumerate(row) if _looks_like_stop_header(value)),
+                                None,
+                            )
+                        elif labels != signature:
+                            raise MergeError(f"{sample_path.name}／{source.sheet}：第 {header_row} 行与首份样表的表头不一致。")
+                        continue
+                    if stop_index is not None:
+                        marker = row[stop_index] if stop_index < len(row) else None
+                        if not _is_number_like(marker):
+                            break
+                    sample.append(row)
+                    if len(sample) >= 200:
                         break
-                    if headers is None:
-                        headers = list(row)
-                        signature = labels
-                        stop_index = next(
-                            (index for index, value in enumerate(row) if _looks_like_stop_header(value)),
-                            None,
-                        )
-                    elif labels != signature:
-                        raise MergeError(f"{sample_path.name}：第 {header_row} 行与首份样表的表头不一致。")
-                    continue
-                if stop_index is not None:
-                    marker = row[stop_index] if stop_index < len(row) else None
-                    if not _is_number_like(marker):
-                        break
-                sample.append(row)
-                if len(sample) >= 200:
-                    break
-            if not found_header or not labels:
-                raise MergeError(f"{sample_path.name}：第 {header_row} 行没有表头，请确认行号。")
+                if not found_header or not labels:
+                    raise MergeError(f"{sample_path.name}／{source.sheet}：第 {header_row} 行没有表头，请确认行号。")
+                if guess_types:
+                    for index, _ in signature:
+                        values = [row[index] for row in sample if index < len(row) and not is_blank(row[index])]
+                        if values:
+                            evidence.setdefault(index, set()).add(_guess_type(values))
         finally:
             closer()
-        if guess_types:
-            for index, _ in signature:
-                values = [row[index] for row in sample if index < len(row) and not is_blank(row[index])]
-                if values:
-                    evidence.setdefault(index, set()).add(_guess_type(values))
 
     if headers is None or all(is_blank(h) for h in headers):
         raise MergeError(f"第 {header_row} 行没有表头内容，请改成正确的表头行号")
-    if len(paths) > 1 and len({label for _, label in signature}) != len(signature):
+    if len({label for _, label in signature}) != len(signature):
         raise MergeError("共同表头有重复列名，无法自动区分。请先为这些列设置不同名称。")
 
     columns: list[ColumnSpec] = []
@@ -1006,17 +1334,22 @@ def build_profile_from_files(
         if index == stop_index:
             stop_column = name
 
+        leaf = name.split(" / ")[-1]
         if index == stop_index:
             spec_type, decimals = "int", None
-        elif any(word in name for word in MONEY_KEYWORDS):
-            spec_type, decimals = "number", 2
-        elif name == "培训时间" or any(word in name for word in TEXT_FORCE_KEYWORDS):
+        elif leaf == "培训时间" or any(word in leaf for word in TEXT_FORCE_KEYWORDS):
             spec_type, decimals = "text", None
+        elif evidence.get(index) == {"percent"}:
+            spec_type, decimals = "percent", None
+        elif any(word in leaf for word in MONEY_KEYWORDS):
+            spec_type, decimals = "number", 2
         elif guess_types:
             types = evidence.get(index, set())
             if len(types) == 1:
                 spec_type = next(iter(types))
-            elif types == {"int", "number"}:
+            elif types <= {"date", "datetime"} and types:
+                spec_type = "datetime"
+            elif types <= {"int", "number", "percent"} and types:
                 spec_type = "number"
             else:
                 spec_type = "text"
@@ -1025,12 +1358,15 @@ def build_profile_from_files(
             spec_type, decimals = "text", None
 
         columns.append(ColumnSpec(field=name, match=[_clean_header_name(header) or str(header)],
-                                  type=spec_type, decimals=decimals, required=len(paths) > 1))
+                                  type=spec_type, decimals=decimals, required=len(paths) > 1,
+                                  preserve_clock=spec_type == "date",
+                                  date_format="%Y-%m-%d %H:%M:%S" if spec_type == "datetime" else "%Y-%m-%d"))
 
+    rule.header_signature = header_signature(headers)
+    rule.stop_column = stop_column
     profile = MergeProfile(
         profile_name=f"{path.stem} 模板",
-        source=SourceRule(header_row=header_row, sheets=sheet, stop_column=stop_column,
-                          header_signature=header_signature(headers)),
+        source=rule,
         columns=columns,
         dedupe=DedupeRule(enabled=False, keys=[columns[0].field] if columns else []),
         output=OutputRule(file_name_template=f"{path.stem}_合并_{{yyyyMMdd_HHmmss}}.xlsx"),
@@ -1044,7 +1380,12 @@ def _guess_type(values: Sequence[Any]) -> str:
     if not values:
         return "text"
     if all(_looks_like_date(v) for v in values):
-        return "date"
+        has_clock = any((isinstance(v, dt.datetime) and v.time() != dt.time())
+                        or (isinstance(v, str) and ":" in v) for v in values)
+        return "datetime" if has_clock else "date"
+    if all(isinstance(v, str) and v.strip().endswith(("%", "％")) and _to_number(v) is not None
+           for v in values):
+        return "percent"
     numeric: list[float] = []
     for value in values:
         if isinstance(value, bool):
@@ -1052,11 +1393,11 @@ def _guess_type(values: Sequence[Any]) -> str:
         if isinstance(value, (int, float)):
             numeric.append(float(value))
         elif isinstance(value, str):
-            text = value.strip().replace(",", "").rstrip("%")
+            text = value.strip().replace(",", "")
             if re.fullmatch(r"0[0-9]+", text):
                 return "text"
             try:
-                numeric.append(float(text))
+                numeric.append(float(text[:-1]) / 100 if text.endswith("%") else float(text))
             except ValueError:
                 return "text"
         else:
@@ -1125,12 +1466,33 @@ def write_workbook(
 ) -> Path:
     """把合并结果写成带统一表头样式的 xlsx。"""
     out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists() and not profile.output.overwrite:
+        out_path = unique_path(out_path)
+    try:
+        workbook = Workbook(write_only=True)
+        append_sheet(workbook, rows, profile, columns)
+        workbook.save(out_path)
+    except PermissionError as exc:
+        raise MergeError(
+            f"无法写入这个文件：\n{out_path}\n\n"
+            f"系统返回：{exc}\n\n"
+            "常见原因：\n"
+            "· 同名文件正在 Excel 里打开着 → 先关掉它\n"
+            "· 文件夹只读 / 当前账号没有写权限 → 换一个文件夹（比如桌面）\n"
+            "· 被安全软件拦截（文档保护、受控文件夹访问）→ 换个位置或加白名单"
+        ) from exc
+    except OSError as exc:
+        raise MergeError(f"写入失败：{out_path}\n{exc}") from exc
+    return out_path
+
+
+def append_sheet(workbook, rows, profile, columns):
     header_fields = list(columns or [c.field for c in profile.columns])
     if len(rows) > 1_048_575:
         raise MergeError("数据超过 Excel 单工作表容量（含表头最多 1,048,576 行），请分批导出。")
     out = profile.output
 
-    workbook = Workbook(write_only=True)
     sheet = workbook.create_sheet((out.sheet_name or "汇总")[:31])
 
     header_font = Font(bold=out.header_bold, size=11)
@@ -1183,6 +1545,7 @@ def write_workbook(
         i: ("0." + "0" * s.decimals) for i, s in enumerate(specs)
         if s.type == "number" and s.decimals
     }
+    number_formats.update({i: "0.##%" for i, spec in enumerate(specs) if spec.type == "percent"})
 
     def formatted_row(row: Sequence[Any]) -> Iterator[Any]:
         for index, value in enumerate(row):
@@ -1196,32 +1559,19 @@ def write_workbook(
                 cell.data_type = "s"
             if is_date:
                 cell.number_format = date_formats.get(index, "yyyy-mm-dd")
+                if (index < len(specs) and specs[index].preserve_clock and
+                        isinstance(value, dt.datetime) and value.time() != dt.time()
+                        and specs[index].type == "date"):
+                    cell.number_format = "yyyy-mm-dd hh:mm:ss"
             elif index in number_formats:
                 cell.number_format = number_formats[index]
             if data_border is not None:
                 cell.border = data_border
             yield cell
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists() and not out.overwrite:
-        out_path = unique_path(out_path)
-    try:
-        sheet.append(headers)
-        for row in rows:
-            sheet.append(formatted_row(row))
-        workbook.save(out_path)
-    except PermissionError as exc:
-        raise MergeError(
-            f"无法写入这个文件：\n{out_path}\n\n"
-            f"系统返回：{exc}\n\n"
-            "常见原因：\n"
-            "· 同名文件正在 Excel 里打开着 → 先关掉它\n"
-            "· 文件夹只读 / 当前账号没有写权限 → 换一个文件夹（比如桌面）\n"
-            "· 被安全软件拦截（文档保护、受控文件夹访问）→ 换个位置或加白名单"
-        ) from exc
-    except OSError as exc:
-        raise MergeError(f"写入失败：{out_path}\n{exc}") from exc
-    return out_path
+    sheet.append(headers)
+    for row in rows:
+        sheet.append(formatted_row(row))
 
 
 def unique_path(path: Path) -> Path:

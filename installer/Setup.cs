@@ -12,7 +12,7 @@ namespace ExcelMergerSetup
     internal static class Info
     {
         public const string ProductName = "Excel 合并助手";
-        public const string Version = "1.3.0";
+        public const string Version = "1.8.0";
         public const string Publisher = "内部工具";
         public const string ExeName = "Excel合并助手.exe";
         public const string UninstallExeName = "uninstall.exe";

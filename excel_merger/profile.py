@@ -13,10 +13,11 @@ from typing import Any
 
 # ---------------------------------------------------------------- 列定义
 
-COLUMN_TYPES = ("text", "number", "int", "date", "datetime", "bool")
+COLUMN_TYPES = ("text", "number", "int", "percent", "date", "datetime", "bool")
 TYPE_LABELS = {
     "text": "文本",
     "number": "数字",
+    "percent": "百分比",
     "int": "整数",
     "date": "日期",
     "datetime": "日期时间",
@@ -38,6 +39,8 @@ class ColumnSpec:
     date_format: str = "%Y-%m-%d"               # 日期输出格式（strftime）
     default: Any = None                         # 源列为空时填入的值
     trim: bool = True                           # 去掉首尾空白（含全角空格、换行）
+    preserve_clock: bool = False                 # 自动日期列遇到时分秒时保留
+    normalize_text: bool = True
 
     def __post_init__(self) -> None:
         if self.type not in COLUMN_TYPES:
@@ -101,6 +104,10 @@ class SourceRule:
         default_factory=lambda: [".xlsx", ".xlsm", ".xls", ".csv"]
     )
     header_signature: list[str] = field(default_factory=list)
+    header_depth: int = 1
+    record_column: str = ""  # 此列为空的行跳过，继续读取下一行
+    record_values: list[str] = field(default_factory=list)
+    require_formula_results: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "SourceRule":
@@ -110,7 +117,7 @@ class SourceRule:
 
     @property
     def first_data_row(self) -> int:
-        return self.data_start_row or (self.header_row + 1)
+        return self.data_start_row or (self.header_row + self.header_depth)
 
 
 # ---------------------------------------------------------------- 输出设置
@@ -150,6 +157,7 @@ class MergeProfile:
     trim_text: bool = True
     drop_empty_rows: bool = True
     output: OutputRule = field(default_factory=OutputRule)
+    round_integers: bool = False
 
     # -- 序列化 ------------------------------------------------------
     @classmethod
@@ -161,6 +169,7 @@ class MergeProfile:
             dedupe=DedupeRule.from_dict(data.get("dedupe")),
             subtotal=SubtotalRule.from_dict(data.get("subtotal")),
             trim_text=bool(data.get("trimText", True)),
+            round_integers=bool(data.get("roundIntegers", False)),
             drop_empty_rows=bool(data.get("dropEmptyRows", True)),
             output=OutputRule.from_dict(data.get("output")),
         )
@@ -173,6 +182,7 @@ class MergeProfile:
             "dedupe": asdict(self.dedupe),
             "subtotal": asdict(self.subtotal),
             "trimText": self.trim_text,
+            "roundIntegers": self.round_integers,
             "dropEmptyRows": self.drop_empty_rows,
             "output": asdict(self.output),
         }
@@ -204,8 +214,10 @@ class MergeProfile:
             seen.add(col.field)
         if self.source.header_row < 1:
             problems.append("表头行号必须 ≥ 1。")
-        if self.source.first_data_row <= self.source.header_row:
-            problems.append("数据起始行必须大于表头行。")
+        if self.source.header_depth < 1:
+            problems.append("表头行数必须 ≥ 1。")
+        if self.source.first_data_row < self.source.header_row + self.source.header_depth:
+            problems.append("数据起始行必须在整个表头之后。")
         if self.dedupe.enabled and self.dedupe.keys:
             missing = [k for k in self.dedupe.keys if k not in seen]
             if missing:

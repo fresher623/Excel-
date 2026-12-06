@@ -20,7 +20,7 @@ import tkinter as tk
 from typing import Any, Callable
 
 from . import APP_NAME, __version__
-from . import engine
+from . import engine, payroll
 from .offline import enforce_offline, is_offline
 from .profile import (
     COLUMN_TYPES,
@@ -65,6 +65,46 @@ FONT_BTN = (FONT_FAMILY, 11, "bold")
 
 LEVEL_COLORS = {"ok": OK_COLOR, "warn": WARN_COLOR, "error": ERR_COLOR, "info": MUTED}
 LEVEL_LABELS = {"ok": "成功", "warn": "提示", "error": "错误", "info": "信息"}
+
+TEMPLATE_INTRO = "先核对从哪张表、哪一行读取，再预览结果。自动识别后通常只需检查列名和类型。"
+TEMPLATE_HELP = {
+    "模板操作": (
+        ("模板名称", "给这组规则起个便于识别的名字，例如「月度工资台账」。文件名里的 {name} 也会使用它。"),
+        ("打开 / 保存 / 另存为", "打开已有的 JSON 模板。保存会更新当前模板；另存为会写入新的模板文件。"),
+        ("按文件生成", "从已添加的文件识别列名和数据类型。请在弹窗里确认表头行或连续范围，例如 3-6。"),
+        ("查找历史模板", "按当前批次的工作表和表头查找保存过的模板。如果有多份匹配，可以选择一份。"),
+        ("工资表四年度汇总", "从「选择文件」选表四后，程序使用年度汇总规则，按单位、姓名和年月核对重复。此页的通用参数用于手动模板，表四自动模式按自己的规则运行。"),
+    ),
+    "读取设置": (
+        ("表头行 / 表头行数", "表头是写列名的那几行。若第 3 到第 6 行是表头，表头行填 3，行数填 4。报表大标题和单位行不要计入。"),
+        ("工作表", "填源文件底部的页签名，可填多个，用逗号分隔。all 会读取所有符合条件的页签，*月表 可匹配以「月表」结尾的页签。"),
+        ("跳过行", "按 Excel 左侧行号填写。例如 7,10 会跳过这两行，其余数据继续读取。留空表示不单独跳行。"),
+        ("结束列", "填源表的列名，例如「序号」。遇到这一列为空或不是数字时，会停止读取当前工作表后续行。有中间空行的表可留空。"),
+        ("包含隐藏工作表", "勾选后，符合「工作表」条件的隐藏页签也会参与读取。"),
+    ),
+    "数据清洗": (
+        ("去掉首尾空格", "清理文字开头和结尾的空格，文字中间的空格会保留。"),
+        ("删除空行", "跳过整行为空或合并后的业务列全为空的行。数字 0 会保留。"),
+        ("跨文件去重", "按输出列名填写去重依据，多个列用逗号分隔，例如「工号,年月」。留空时比较整行业务列。重复可出现在同一文件或不同文件。"),
+        ("保留第一条 / 保留最后一条", "遇到相同的去重键，按文件列表、工作表及行的读取顺序，保留最早或最后读到的一条。需要保留不同月份时，请把年月也放进去重键。"),
+        ("跳过小计行", "检查原表每行前六列的文字。如果以填写的关键词开头，就跳过该行。多个关键词用逗号分隔，例如「合计,小计」。"),
+        ("整数列遇到小数时取整", "只对「类型」设为整数的列生效。勾选后例如 3.6 会写为 4，默认保留 3.6 并提示。"),
+    ),
+    "输出设置": (
+        ("文件名 / 变量", "设置导出的 Excel 文件名。例如 {name}_{yyyyMMdd}.xlsx 可以得到「工资台账_20261206.xlsx」。yyyy、MM、dd 是年、月、日，HH、mm、ss 是时、分、秒。"),
+        ("工作表名", "导出的 Excel 内部页签名，例如「汇总」。读取设置里的「工作表」控制从源文件读哪个页签。"),
+        ("表头底色", "导出表头使用的颜色，例如 #DCE6F1 是浅蓝色。留空时不填充。"),
+        ("附加来源列", "文件名和工作表记录每行从哪里读取；路径记录源文件完整位置；合并时间记录程序读入该行的时间。可按需勾选。"),
+        ("冻结首行 / 自动筛选 / 自动列宽", "冻结首行让表头在滚动时保持可见；自动筛选给表头加筛选按钮；自动列宽按内容设置列宽。"),
+    ),
+    "列定义": (
+        ("输出列名", "在导出表里看到的列名，可双击修改，例如把「实付」改成「实发工资」。"),
+        ("源表列名 / 别名", "程序用这些名称在源表找列。可填「实付;实发额」匹配不同写法，* 是通配符，多层表头用界面显示的完整名称，例如「基本工资 / 岗位工资」。"),
+        ("类型", "决定怎样读取这一列。姓名、工号、带前导零的编号用文本，工资金额用数字。还可以选整数、百分比、日期、日期时间或是／否。"),
+        ("必需", "点击打勾后，如果某张工作表找不到对应的列，就跳过该表并在日志里提示。"),
+        ("↑ / ↓ / 删除列 / 新增列", "选中一行后可以调整导出的列顺序或移除该列。新增列后双击填写列名、别名和类型。"),
+    ),
+}
 
 ALIAS_HINT = "别名用分号隔开，支持 * 通配"
 
@@ -259,8 +299,15 @@ class MergeApp(tk.Tk):
         self.profile: MergeProfile = MergeProfile()
         self.column_specs: list[ColumnSpec] = []
         self.result: engine.MergeResult | None = None
+        self.payroll_mode = False
+        self.payroll_sheet: str | None = None
         self.preview_rows: list[list[Any]] = []
         self.preview_columns: list[str] = []
+        self.source_preview_files: tuple[Path, ...] = ()
+        self.source_preview_scope: tuple | None = None
+        self.source_preview_override = ""
+        self.source_preview_task: tuple | None = None
+        self.source_preview_loaded: tuple | None = None
 
         self.queue: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
@@ -355,23 +402,25 @@ class MergeApp(tk.Tk):
         self.notebook.grid(row=1, column=0, sticky="nsew", padx=14, pady=(6, 0))
         self.tab_files = tk.Frame(self.notebook, bg=CARD)
         self.tab_template = tk.Frame(self.notebook, bg=CARD)
+        self.tab_source_preview = tk.Frame(self.notebook, bg=CARD)
         self.tab_preview = tk.Frame(self.notebook, bg=CARD)
         self.tab_log = tk.Frame(self.notebook, bg=CARD)
         self.tab_guide = tk.Frame(self.notebook, bg=CARD)
-        self.tab_guide = tk.Frame(self.notebook, bg=CARD)
         self.notebook.add(self.tab_files, text="  ① 选择文件  ")
         self.notebook.add(self.tab_template, text="  ② 格式模板  ")
-        self.notebook.add(self.tab_preview, text="  ③ 预览结果  ")
-        self.notebook.add(self.tab_log, text="  ④ 运行日志  ")
-        self.notebook.add(self.tab_guide, text="  使用指南  ")
+        self.notebook.add(self.tab_source_preview, text="  ③ 原表预览  ")
+        self.notebook.add(self.tab_preview, text="  ④ 预览结果  ")
+        self.notebook.add(self.tab_log, text="  ⑤ 运行日志  ")
         self.notebook.add(self.tab_guide, text="  使用指南  ")
 
         self._build_files_tab()
         self._build_template_tab()
+        self._build_source_preview_tab()
         self._build_preview_tab()
         self._build_log_tab()
         self._build_guide_tab()
         self._build_statusbar()
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _event: self._request_source_preview())
 
     def _build_header(self) -> None:
         header = tk.Frame(self, bg=CARD)
@@ -400,7 +449,7 @@ class MergeApp(tk.Tk):
 
     def _build_files_tab(self) -> None:
         frame = self.tab_files
-        frame.grid_rowconfigure(1, weight=1)
+        frame.grid_rowconfigure(2, weight=1)
         frame.grid_columnconfigure(0, weight=1)
 
         bar = tk.Frame(frame, bg=CARD)
@@ -422,8 +471,17 @@ class MergeApp(tk.Tk):
         self.file_count_label = tk.Label(bar, text="0 个文件", bg=CARD, fg=MUTED, font=FONT_SMALL)
         self.file_count_label.pack(side="right")
 
+        self.sheet_picker = tk.Frame(frame, bg=CARD)
+        self.sheet_picker.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+        tk.Label(self.sheet_picker, text="选择工作表", bg=CARD, fg=TEXT, font=FONT).pack(side="left")
+        self.sheet_selector = ttk.Combobox(self.sheet_picker, state="readonly", width=40)
+        self.sheet_selector.pack(side="left", padx=(8, 0))
+        self.sheet_selector.bind("<<ComboboxSelected>>",
+                                 lambda _event: self._select_payroll_sheet(self.sheet_selector.get()))
+        self.sheet_picker.grid_remove()
+
         wrapper = tk.Frame(frame, bg=CARD)
-        wrapper.grid(row=1, column=0, sticky="nsew", padx=16)
+        wrapper.grid(row=2, column=0, sticky="nsew", padx=16)
         wrapper.grid_rowconfigure(0, weight=1)
         wrapper.grid_columnconfigure(0, weight=1)
 
@@ -443,7 +501,7 @@ class MergeApp(tk.Tk):
         self.file_tree.bind("<Delete>", lambda _e: self.remove_selected())
 
         hint = tk.Frame(frame, bg=CARD)
-        hint.grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 14))
+        hint.grid(row=3, column=0, sticky="ew", padx=16, pady=(8, 14))
         self.drop_hint = tk.Label(
             hint, text="提示：直接把 Excel 文件（或文件夹）拖到这个窗口里；合并顺序 = 列表顺序。",
             bg=CARD, fg=MUTED, font=FONT_SMALL)
@@ -476,11 +534,19 @@ class MergeApp(tk.Tk):
 
         body = tk.Frame(frame, bg=CARD)
         body.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 12))
-        body.grid_rowconfigure(1, weight=1)
+        body.grid_rowconfigure(2, weight=1)
         body.grid_columnconfigure(0, weight=1)
 
+        intro = tk.Frame(body, bg=BG)
+        intro.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Button(intro, text="参数说明", style="Small.TButton",
+                   command=self._show_template_help).pack(side="right", padx=8, pady=4)
+        self.template_intro = tk.Label(intro, text=TEMPLATE_INTRO, bg=BG, fg=MUTED,
+                                       font=FONT_SMALL, anchor="w")
+        self.template_intro.pack(side="left", fill="x", expand=True, padx=10)
+
         cards = tk.Frame(body, bg=CARD)
-        cards.grid(row=0, column=0, sticky="ew")
+        cards.grid(row=1, column=0, sticky="ew")
         for column in range(3):
             cards.grid_columnconfigure(column, weight=1)
 
@@ -496,17 +562,50 @@ class MergeApp(tk.Tk):
         self._build_output_settings(output_card)
 
         editor = tk.Frame(body, bg=CARD)
-        editor.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        editor.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
         editor.grid_rowconfigure(1, weight=1)
         editor.grid_columnconfigure(0, weight=1)
         self._build_column_editor(editor)
+
+    def _show_template_help(self, section: str = "模板操作") -> None:
+        dialog = tk.Toplevel(self)
+        dialog.title("格式模板参数说明")
+        dialog.transient(self)
+        dialog.geometry(f"{min(760, self.winfo_screenwidth() - 40)}x{min(500, self.winfo_screenheight() - 100)}")
+        dialog.configure(bg=CARD)
+        book = ttk.Notebook(dialog)
+        book.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+        for title, fields in TEMPLATE_HELP.items():
+            pane = ttk.Frame(book)
+            book.add(pane, text=title)
+            text = tk.Text(pane, wrap="word", bg=CARD, fg=TEXT, font=FONT,
+                           relief="flat", padx=14, pady=10, spacing3=4,
+                           takefocus=True)
+            scroll = ttk.Scrollbar(pane, command=text.yview)
+            text.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right", fill="y")
+            text.pack(side="left", fill="both", expand=True)
+            text.tag_configure("field", font=FONT_BOLD)
+            for label, description in fields:
+                text.insert("end", f"{label}\n", "field")
+                text.insert("end", f"{description}\n\n")
+            text.configure(state="disabled")
+            if title == section:
+                book.select(pane)
+        ttk.Button(dialog, text="关闭", command=dialog.destroy).pack(anchor="e", padx=12, pady=(0, 10))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        book.focus_set()
 
     def _card(self, parent: tk.Misc, title: str) -> tk.Frame:
         outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER,
                          highlightthickness=1, bd=0)
         outer.pack(fill="x", pady=(0, 8))
-        tk.Label(outer, text=title, bg=CARD, fg=TEXT, font=FONT_BOLD).pack(
-            anchor="w", padx=11, pady=(6, 1))
+        header = tk.Frame(outer, bg=CARD)
+        header.pack(fill="x", padx=11, pady=(6, 1))
+        tk.Label(header, text=title, bg=CARD, fg=TEXT, font=FONT_BOLD).pack(side="left")
+        ttk.Button(header, text="说明", style="Small.TButton",
+                   command=lambda: self._show_template_help(title)).pack(side="right")
         inner = tk.Frame(outer, bg=CARD)
         inner.pack(fill="x", padx=11, pady=(0, 7))
         return inner
@@ -538,10 +637,13 @@ class MergeApp(tk.Tk):
                          ttk.Entry(inner, textvariable=self.var_stop_column, width=6), width=6)
 
         self.var_include_hidden = tk.BooleanVar(value=False)
+        self.var_header_depth = tk.StringVar(value="1")
+        self._card_field(inner, 2, 0, "表头行数",
+                         ttk.Spinbox(inner, from_=1, to=50, width=5, textvariable=self.var_header_depth))
         ttk.Checkbutton(inner, text="包含隐藏工作表", variable=self.var_include_hidden).grid(
-            row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+            row=2, column=2, columnspan=2, sticky="w", pady=(4, 0))
 
-        tk.Label(inner, text="表头行 = 真正表头所在行；结束列填「序号」可自动跳过下方的合计/签字行",
+        tk.Label(inner, text="第 3 到第 6 行是表头时，表头行填 3，行数填 4。",
                  bg=CARD, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left",
                  wraplength=330).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
@@ -551,6 +653,7 @@ class MergeApp(tk.Tk):
         inner.grid_columnconfigure(3, weight=1)
 
         self.var_trim = tk.BooleanVar(value=True)
+        self.var_round_integers = tk.BooleanVar(value=False)
         self.var_drop_empty = tk.BooleanVar(value=True)
         self.var_dedupe = tk.BooleanVar(value=False)
         self.var_subtotal = tk.BooleanVar(value=False)
@@ -570,15 +673,17 @@ class MergeApp(tk.Tk):
         ttk.Combobox(dedupe_tail, textvariable=self.var_dedupe_keep, width=9, state="readonly",
                      values=["保留第一条", "保留最后一条"]).pack(side="left", padx=(4, 0))
 
-        ttk.Checkbutton(inner, text="踢掉小计行", variable=self.var_subtotal).grid(
+        ttk.Checkbutton(inner, text="跳过小计行", variable=self.var_subtotal).grid(
             row=2, column=0, sticky="w", pady=2)
         self.var_subtotal_words = tk.StringVar(value="合计,小计,总计")
         ttk.Entry(inner, textvariable=self.var_subtotal_words, width=24).grid(
             row=2, column=1, columnspan=3, sticky="w", padx=(6, 0), pady=2)
 
-        tk.Label(inner, text="去重留空=整行相同；小计行的关键字用逗号分隔",
-                 bg=CARD, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left",
-                 wraplength=330).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(inner, text="整数列遇到小数时取整（默认保留原值）",
+                        variable=self.var_round_integers).grid(row=3, column=0, columnspan=4, sticky="w")
+        tk.Label(inner, text="去重列要能唯一识别记录，例如「工号,年月」。",
+                 bg=CARD, fg=MUTED, font=FONT_SMALL, justify="left", wraplength=300).grid(
+                     row=4, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
     def _build_output_settings(self, parent: tk.Misc) -> None:
         inner = self._card(parent, "输出设置")
@@ -625,7 +730,7 @@ class MergeApp(tk.Tk):
             ttk.Checkbutton(layout_row, text=text, variable=var).grid(
                 row=index // 2, column=index % 2, sticky="w")
 
-        tk.Label(inner, text="变量 {yyyy}{MM}{dd}{HH}{mm}{ss}{name}",
+        tk.Label(inner, text="文件名中的 {name} 是模板名，{yyyyMMdd} 是导出日期。",
                  bg=CARD, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left",
                  wraplength=330).grid(row=4, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
@@ -633,6 +738,8 @@ class MergeApp(tk.Tk):
         bar = tk.Frame(parent, bg=CARD)
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         tk.Label(bar, text="列定义", bg=CARD, fg=TEXT, font=FONT_BOLD).pack(side="left")
+        ttk.Button(bar, text="列定义说明", style="Small.TButton",
+                   command=lambda: self._show_template_help("列定义")).pack(side="left", padx=8)
         ttk.Button(bar, text="＋ 新增列", style="Small.TButton",
                    command=self.add_column).pack(side="right", padx=3)
         ttk.Button(bar, text="删除列", style="Small.TButton",
@@ -682,6 +789,137 @@ class MergeApp(tk.Tk):
             self._refresh_column_tree()
 
     # ------------------------------------------------------------ 预览页
+
+    def _build_source_preview_tab(self) -> None:
+        frame = self.tab_source_preview
+        frame.grid_rowconfigure(2, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+
+        bar = ttk.Frame(frame, style="Card.TFrame")
+        bar.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 6))
+        ttk.Label(bar, text="源文件", style="Card.TLabel").pack(side="left")
+        self.source_preview_file = ttk.Combobox(bar, state="disabled", width=29)
+        self.source_preview_file.pack(side="left", padx=(8, 16))
+        self.source_preview_file.bind("<<ComboboxSelected>>", lambda _event: self._source_preview_file_changed())
+        ttk.Label(bar, text="工作表", style="Card.TLabel").pack(side="left")
+        self.source_preview_sheet = ttk.Combobox(bar, state="disabled", width=28)
+        self.source_preview_sheet.pack(side="left", padx=8)
+        self.source_preview_sheet.bind("<<ComboboxSelected>>", lambda _event: self._source_preview_sheet_changed())
+        self.source_preview_refresh = ttk.Button(bar, text="刷新原表", style="Small.TButton", state="disabled",
+                                                 command=lambda: self._request_source_preview(force=True))
+        self.source_preview_refresh.pack(side="left", padx=(4, 0))
+        self.source_preview_info = ttk.Label(frame, text="请先添加要预览的文件。", style="CardMuted.TLabel")
+        self.source_preview_info.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 8))
+
+        wrapper = ttk.Frame(frame, style="Card.TFrame")
+        wrapper.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 14))
+        wrapper.grid_rowconfigure(0, weight=1)
+        wrapper.grid_columnconfigure(0, weight=1)
+        self.source_preview_tree = ttk.Treeview(wrapper, show="tree headings", selectmode="none")
+        self.source_preview_tree.heading("#0", text="行号")
+        self.source_preview_tree.column("#0", width=round(self.winfo_fpixels("38p")), stretch=False, anchor="center")
+        yscroll = ttk.Scrollbar(wrapper, orient="vertical", command=self.source_preview_tree.yview)
+        xscroll = ttk.Scrollbar(wrapper, orient="horizontal", command=self.source_preview_tree.xview)
+        self.source_preview_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.source_preview_tree.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+
+    def _source_preview_file_changed(self) -> None:
+        self.source_preview_override = ""
+        self._request_source_preview()
+
+    def _source_preview_sheet_changed(self) -> None:
+        self.source_preview_override = self.source_preview_sheet.get()
+        self._request_source_preview()
+
+    def _request_source_preview(self, *, force: bool = False) -> None:
+        if self.notebook.select() != str(self.tab_source_preview) or self.source_preview_task is not None:
+            return
+        if self.worker and self.worker.is_alive():
+            self.source_preview_info.configure(text="等待当前任务完成后读取原表。")
+            return
+        files = tuple(self.files)
+        if files != self.source_preview_files:
+            old_index = self.source_preview_file.current()
+            old_file = self.source_preview_files[old_index] if old_index >= 0 else None
+            self.source_preview_files = files
+            self.source_preview_override = ""
+            self.source_preview_file.configure(values=[f"{i}. {p.name}" for i, p in enumerate(files, 1)])
+            self.source_preview_file.set("")
+            if files:
+                self.source_preview_file.current(files.index(old_file) if old_file in files else 0)
+        if not files:
+            self.source_preview_loaded = None
+            self._clear_source_preview()
+            self.source_preview_file.configure(state="disabled")
+            self.source_preview_refresh.configure(state="disabled")
+            self.source_preview_info.configure(text="请先添加要预览的文件。")
+            return
+
+        rule = self._collect_profile().source
+        if self.payroll_sheet:
+            patterns = (self.payroll_sheet,)
+        else:
+            patterns = tuple(rule.sheets) if isinstance(rule.sheets, list) else ()
+        scope = (patterns, rule.include_hidden_sheets)
+        if scope != self.source_preview_scope:
+            self.source_preview_scope = scope
+            self.source_preview_override = ""
+        path = files[self.source_preview_file.current()]
+        request = (path, patterns, self.source_preview_override, rule.include_hidden_sheets)
+        if not force and request == self.source_preview_loaded:
+            return
+        self.source_preview_task = request
+        self._clear_source_preview()
+        self._busy(True)
+        self.source_preview_file.configure(state="disabled")
+        self.source_preview_refresh.configure(state="disabled")
+        self.source_preview_info.configure(text=f"正在读取原表 · {path.name}")
+
+        def work():
+            try:
+                preview = engine.read_source_preview(*request)
+                self.queue.put(("source_preview_done", request, preview, ""))
+            except Exception as exc:
+                self.queue.put(("source_preview_done", request, None, str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _clear_source_preview(self) -> None:
+        self.source_preview_tree.delete(*self.source_preview_tree.get_children())
+        self.source_preview_tree.configure(columns=())
+        self.source_preview_sheet.configure(values=(), state="disabled")
+        self.source_preview_sheet.set("")
+
+    def _finish_source_preview(self, request: tuple, preview: engine.SourcePreview | None, error: str) -> None:
+        self.source_preview_task = None
+        self.source_preview_loaded = request
+        self._busy(False)
+        self._request_source_preview()
+        if self.source_preview_task is not None or self.source_preview_loaded != request:
+            return
+        self.source_preview_file.configure(state="readonly")
+        self.source_preview_refresh.configure(state="normal")
+        if preview is None:
+            self.source_preview_info.configure(text=f"无法预览原表 · {error}")
+            return
+        self.source_preview_sheet.configure(values=preview.sheets,
+                                            state="readonly" if len(preview.sheets) > 1 else "disabled")
+        self.source_preview_sheet.set(preview.sheet)
+        width = max(map(len, preview.rows), default=0)
+        columns = [engine.column_letter(i) for i in range(width)]
+        self.source_preview_tree.configure(columns=columns)
+        column_width = round(self.winfo_fpixels("92p"))
+        for column in columns:
+            self.source_preview_tree.heading(column, text=column)
+            self.source_preview_tree.column(column, width=column_width, stretch=False, anchor="w")
+        for i, row in enumerate(preview.rows, 1):
+            self.source_preview_tree.insert("", "end", text=str(i), values=row)
+        self.source_preview_tree.xview_moveto(0)
+        self.source_preview_info.configure(
+            text=f"显示 {len(preview.rows)} 行 · {width} 列"
+                 f"   原始表格范围最多 {engine.SOURCE_PREVIEW_ROWS} 行 × {engine.SOURCE_PREVIEW_COLUMNS} 列")
 
     def _build_preview_tab(self) -> None:
         frame = self.tab_preview
@@ -758,8 +996,11 @@ class MergeApp(tk.Tk):
         text.tag_configure("section", font=FONT_BOLD, foreground=TEXT, spacing1=9)
         sections = (
             ("第一次合并", "添加两份或更多同格式表格，条数可以不同。程序先找历史模板，再尝试生成。到「格式模板」核对表头、列类型和结束列。识别不准确时，点「按文件生成」手动确认表头行。"),
+            ("选择工资工作表", "添加原版工资工作簿后，可在文件列表上方选择要处理的工作表。表四按单位、姓名和年份汇总，并检查同月重复。"),
+            ("多行表头", "例如第 1 行是「收入、支出」，第 2 行各有「金额」。在「按文件生成」中输入 1-2，预览将分别显示「收入 / 金额」与「支出 / 金额」。范围不含报表标题和数据行。"),
+            ("查看原表", "点「原表预览」查看当前所选工作表。每次只读取一个文件的一张表，最多显示 30 行和 48 列。可以切换源文件或页签查看排版和表头行号。"),
             ("换一批文件", "先在「选择文件」点「清空」，再添加下一批。旧格式会自动找回已保存的模板。匹配到多份模板时，按提示选择。也可以点「格式模板 → 查找历史模板」手动搜索当前批次。"),
-            ("预览并导出", "点「预览前 50 行」，核对列名和数据后点「合并并导出」，选择输出目录。50 行是每个文件的预览上限，正式导出会处理全部有效数据。"),
+            ("预览并导出", "点「预览前 50 行」，核对数据后点「合并并导出」。普通表格每份预览最多 50 条；工资年度汇总先核对整批数据，再显示前 50 条汇总结果。"),
             ("课时费表单示例", "标题和单位占前两行时，表头选第 3 行，结束列选「序号」。身份证号、银行账号选文本。可以用自带的课时费模板，或从样表生成后保存。"),
             ("遇到错误", "到「运行日志」查看失败的文件、工作表和原因。表格结构不一致时，按格式分批处理。常用模板点「保存」后，下次便可自动匹配。"),
         )
@@ -827,6 +1068,7 @@ class MergeApp(tk.Tk):
         state = "disabled" if busy else "normal"
         self.btn_merge.configure(state=state)
         self.btn_preview.configure(state=state)
+        self.sheet_selector.configure(state="disabled" if busy else "readonly")
 
     # -------------------------------------------------------------- 文件
 
@@ -843,7 +1085,7 @@ class MergeApp(tk.Tk):
         if not folder:
             return
         found: list[str] = []
-        for pattern in ("*.xlsx", "*.xlsm", "*.csv"):
+        for pattern in ("*.xlsx", "*.xlsm", "*.xls", "*.csv"):
             found.extend(str(p) for p in sorted(Path(folder).glob(pattern)))
         if not found:
             messagebox.showinfo("没有找到表格", "这个文件夹里没有 .xlsx / .csv 文件。")
@@ -855,14 +1097,13 @@ class MergeApp(tk.Tk):
         for raw in paths:
             path = Path(raw)
             if path.is_dir():
-                for pattern in ("*.xlsx", "*.xlsm", "*.csv"):
+                for pattern in ("*.xlsx", "*.xlsm", "*.xls", "*.csv"):
                     expanded.extend(str(p) for p in sorted(path.glob(pattern)))
             else:
                 expanded.append(raw)
         self.add_paths(expanded)
 
     def add_paths(self, paths: list[str]) -> None:
-        new_batch = not self.files
         existing = {p.resolve() for p in self.files}
         added = 0
         for raw in paths:
@@ -872,8 +1113,7 @@ class MergeApp(tk.Tk):
             if path.suffix.lower() not in engine.SUPPORTED_SUFFIXES:
                 self.log("warn", f"跳过不支持的文件：{path.name}")
                 continue
-            if path.suffix.lower() == ".xls":
-                self.log("warn", f"{path.name} 是旧版 .xls，请在 Excel 里另存为 .xlsx")
+            if path.name.startswith("~$"):
                 continue
             resolved = path.resolve()
             if resolved in existing:
@@ -884,10 +1124,7 @@ class MergeApp(tk.Tk):
         if added:
             self.refresh_file_tree()
             self.log("info", f"添加了 {added} 个文件，共 {len(self.files)} 个")
-            if new_batch:
-                self._prepare_batch_template()
-            elif not self.column_specs:
-                self.autodetect_columns(quiet=True)
+            self._prepare_batch_template()
 
     def refresh_file_tree(self) -> None:
         self.file_tree.delete(*self.file_tree.get_children())
@@ -901,6 +1138,8 @@ class MergeApp(tk.Tk):
             self.file_tree.insert("", "end", iid=str(index - 1), values=(
                 index, path.name, str(path.parent), size, mtime))
         self.file_count_label.configure(text=f"{len(self.files)} 个文件")
+        if self.notebook.select() == str(self.tab_source_preview):
+            self.after_idle(self._request_source_preview)
 
     def _selected_indices(self) -> list[int]:
         return sorted(int(iid) for iid in self.file_tree.selection())
@@ -910,10 +1149,22 @@ class MergeApp(tk.Tk):
             if 0 <= index < len(self.files):
                 del self.files[index]
         self.refresh_file_tree()
+        if self.files:
+            self._prepare_batch_template()
+        else:
+            self._hide_sheet_selector()
 
     def clear_files(self) -> None:
         self.files.clear()
+        self._hide_sheet_selector()
         self.refresh_file_tree()
+
+    def _hide_sheet_selector(self) -> None:
+        self.payroll_mode = False
+        self.template_intro.configure(text=TEMPLATE_INTRO)
+        self.payroll_sheet = None
+        self.sheet_selector.set("")
+        self.sheet_picker.grid_remove()
 
     def move_selected(self, delta: int) -> None:
         indices = self._selected_indices()
@@ -929,10 +1180,16 @@ class MergeApp(tk.Tk):
     # -------------------------------------------------------------- 模板
 
     def _apply_profile(self, profile: MergeProfile) -> None:
+        self.payroll_mode = False
+        self.source_preview_override = ""
+        self.template_intro.configure(text=TEMPLATE_INTRO)
+        self.payroll_sheet = None
+        self.sheet_selector.set("")
         self.profile = profile
         self.column_specs = [ColumnSpec.from_dict(c.to_dict()) for c in profile.columns]
         self.var_profile_name.set(profile.profile_name)
         self.var_header_row.set(str(profile.source.header_row))
+        self.var_header_depth.set(str(profile.source.header_depth))
         sheets = profile.source.sheets
         if isinstance(sheets, list):
             self.var_sheets.set(",".join(str(s) for s in sheets))
@@ -942,6 +1199,7 @@ class MergeApp(tk.Tk):
         self.var_stop_column.set(profile.source.stop_column)
         self.var_include_hidden.set(profile.source.include_hidden_sheets)
         self.var_trim.set(profile.trim_text)
+        self.var_round_integers.set(profile.round_integers)
         self.var_drop_empty.set(profile.drop_empty_rows)
         self.var_dedupe.set(profile.dedupe.enabled)
         self.var_dedupe_keys.set("，".join(profile.dedupe.keys) if profile.dedupe.keys else "")
@@ -971,6 +1229,7 @@ class MergeApp(tk.Tk):
                 return fallback
 
         header_row = max(1, as_int(self.var_header_row.get(), 1))
+        depth = max(1, as_int(self.var_header_depth.get(), 1))
 
         raw_sheets = self.var_sheets.get().strip()
         if not raw_sheets or raw_sheets.lower() == "all":
@@ -1000,14 +1259,17 @@ class MergeApp(tk.Tk):
             source=replace(
                 self.profile.source,
                 header_row=header_row,
+                header_depth=depth,
                 skip_rows=skip_rows,
                 sheets=sheets,
                 include_hidden_sheets=self.var_include_hidden.get(),
                 stop_column=self.var_stop_column.get().strip(),
-                data_start_row=self.profile.source.data_start_row if header_row == self.profile.source.header_row else None,
+                data_start_row=self.profile.source.data_start_row if
+                (header_row, depth) == (self.profile.source.header_row, self.profile.source.header_depth) else None,
                 header_signature=self.profile.source.header_signature
-                if (header_row, sheets, self.var_include_hidden.get()) ==
-                (self.profile.source.header_row, self.profile.source.sheets, self.profile.source.include_hidden_sheets) else [],
+                if (header_row, depth, sheets, self.var_include_hidden.get()) ==
+                (self.profile.source.header_row, self.profile.source.header_depth,
+                 self.profile.source.sheets, self.profile.source.include_hidden_sheets) else [],
             ),
             columns=[ColumnSpec.from_dict(c.to_dict()) for c in self.column_specs],
             dedupe=DedupeRule(
@@ -1020,6 +1282,7 @@ class MergeApp(tk.Tk):
                 patterns=[p.strip() for p in self.var_subtotal_words.get().replace("，", ",").split(",") if p.strip()],
             ),
             trim_text=self.var_trim.get(),
+            round_integers=self.var_round_integers.get(),
             drop_empty_rows=self.var_drop_empty.get(),
             output=replace(
                 self.profile.output,
@@ -1061,6 +1324,9 @@ class MergeApp(tk.Tk):
         elif key == "type":
             reverse = {v: k for k, v in TYPE_LABELS.items()}
             spec.type = reverse.get(value, "text")
+            spec.preserve_clock = False
+            if spec.type == "datetime" and spec.date_format == "%Y-%m-%d":
+                spec.date_format = "%Y-%m-%d %H:%M:%S"
         elif key == "required":
             spec.required = value.strip() in ("✔", "1", "是", "true", "True")
         self._refresh_column_tree()
@@ -1101,6 +1367,8 @@ class MergeApp(tk.Tk):
         try:
             files = list(self.files)
             multi = len(files) > 1
+            depth = profile.source.header_depth
+            profile.source.header_depth = 1  # show physical rows in the selection dialog
             candidates = (engine.shared_header_candidates(files, profile) if multi
                           else engine.header_candidates(files[0], profile))
             header = profile.source.header_row
@@ -1115,9 +1383,16 @@ class MergeApp(tk.Tk):
                 suggested = max(shared, key=lambda number: (len(candidates[number]), -number))
             else:
                 suggested = header
+            grouped = engine.suggest_grouped_header(files[0], profile)
+            if depth > 1:
+                suggested = header
+            elif grouped:
+                suggested, depth = grouped
+            elif not multi and suggested == header and header == 1 and len(candidates.get(1, [])) <= 1:
+                suggested = next((n for n, labels in candidates.items() if len(labels) >= 2), header)
             if quiet:
                 header = suggested
-                if multi and not shared and not numbered:
+                if multi and not shared and not numbered and not grouped:
                     self.log("warn", "未找到明确的共同表头。请点「按文件生成」确认表头行。")
                     return
             else:
@@ -1126,25 +1401,32 @@ class MergeApp(tk.Tk):
                     for number, labels in candidates.items()
                 ) or "前 12 行未找到共享的候选表头。可手动输入行号。"
                 sample_info = f"已比较 {len(files)} 份样表" if multi else files[0].name
-                header = simpledialog.askinteger(
+                selected = simpledialog.askstring(
                     "确认表头行",
-                    f"{sample_info}\n\n{choices}\n\n请输入实际表头的行号。",
-                    initialvalue=suggested, minvalue=1, parent=self,
+                    f"{sample_info}\n\n{choices}\n\n输入表头行号或连续范围，例如 3 或 3-5。",
+                    initialvalue=str(suggested) if depth == 1 else f"{suggested}-{suggested + depth - 1}", parent=self,
                 )
-                if header is None:
+                if selected is None:
                     return
+                bounds = selected.strip().split("-")
+                if len(bounds) > 2:
+                    raise ValueError("请输入一个行号或一个连续范围。")
+                header = int(bounds[0])
+                depth = int(bounds[-1]) - header + 1
             generated = engine.build_profile_from_files(
-                files, header_row=header, sheet=profile.source.sheets)
+                files, header_row=header, sheet=profile.source.sheets, header_depth=depth,
+                include_hidden_sheets=profile.source.include_hidden_sheets)
         except Exception as exc:
             if quiet:
                 self.log("warn", f"自动生成模板失败：{exc}")
+                self.set_status(f"请核对文件或在「按文件生成」指定表头：{exc}")
             else:
                 messagebox.showerror("生成模板失败", str(exc))
             return
         self._apply_profile(generated)
         self.template_path = None
         self.template_path_label.configure(text="（新模板，未保存）")
-        self.log("ok", f"已根据 {len(files)} 份样表的第 {header} 行和数据生成 {len(generated.columns)} 列模板："
+        self.log("ok", f"已根据 {len(files)} 份样表从第 {header} 行起的 {depth} 行表头生成 {len(generated.columns)} 列模板："
                        f"{'、'.join(c.field for c in generated.columns)}")
 
     def _history_paths(self) -> list[Path]:
@@ -1191,8 +1473,24 @@ class MergeApp(tk.Tk):
 
     def _prepare_batch_template(self) -> None:
         current = self._collect_profile()
+        previous = self.payroll_sheet
+        choices = payroll.sheet_choices(self.files)
+        self.sheet_selector.configure(values=choices)
+        if choices:
+            self.sheet_picker.grid()
+        else:
+            self._hide_sheet_selector()
         if current.to_dict() != self._template_snapshot:
             self.log("info", "保留了当前未保存的模板修改。可在「格式模板」手动查找历史模板。")
+            return
+        if previous and previous not in choices:
+            self._apply_profile(MergeProfile(profile_name="请选择工作表"))
+            self.template_path = None
+            self.template_path_label.configure(text="请重新选择工作表")
+            self.set_status(f"当前批次中有文件缺少「{previous}」，请重新选择或移除该文件")
+            return
+        if choices:
+            self._select_payroll_sheet(previous or (payroll.SHEET if payroll.SHEET in choices else choices[0]))
             return
         matches = self._history_matches()
         if matches:
@@ -1209,6 +1507,36 @@ class MergeApp(tk.Tk):
         self.template_path = None
         self.template_path_label.configure(text="（未保存）")
         self.autodetect_columns(quiet=True)
+
+    def _select_payroll_sheet(self, sheet: str) -> None:
+        if not self.files or not sheet:
+            return
+        try:
+            if sheet == payroll.SHEET:
+                profile = MergeProfile(profile_name=payroll.TITLE)
+            else:
+                profile = payroll.sheet_profile(self.files[0], sheet)
+        except Exception as exc:
+            self.sheet_selector.set(self.payroll_sheet or "")
+            messagebox.showerror("无法读取工作表", str(exc))
+            return
+        self._apply_profile(profile)
+        self.payroll_mode = sheet == payroll.SHEET
+        if self.payroll_mode:
+            self.template_intro.configure(text="当前为表四自动年度汇总，按单位、完整姓名和年月核对重复。")
+        self.payroll_sheet = sheet
+        self.sheet_selector.set(sheet)
+        self.template_path = None
+        self.template_path_label.configure(text=f"已选择：{sheet}")
+        self.result = None
+        self.preview_tree.delete(*self.preview_tree.get_children())
+        self.preview_tree.configure(columns=())
+        self.preview_rows = []
+        self.preview_columns = []
+        self.preview_info.configure(text="工作表已切换，请重新预览。")
+        self.summary_label.configure(text="")
+        self.set_status(f"已选择「{sheet}」，可以预览或导出")
+        self.log("ok", f"本批选择「{sheet}」")
 
     def find_history_template(self) -> None:
         if not self.files:
@@ -1284,10 +1612,10 @@ class MergeApp(tk.Tk):
     # -------------------------------------------------------------- 任务
 
     def start_preview(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self.source_preview_task or (self.worker and self.worker.is_alive()):
             return
         profile = self._collect_profile()
-        problems = profile.validate()
+        problems = [] if self.payroll_mode else profile.validate()
         if problems:
             messagebox.showwarning("模板不完整", "\n".join(problems))
             self.notebook.select(self.tab_template)
@@ -1298,10 +1626,10 @@ class MergeApp(tk.Tk):
         self._start_job("preview", profile)
 
     def start_export(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self.source_preview_task or (self.worker and self.worker.is_alive()):
             return
         profile = self._collect_profile()
-        problems = profile.validate()
+        problems = [] if self.payroll_mode else profile.validate()
         if problems:
             messagebox.showwarning("模板不完整", "\n".join(problems))
             self.notebook.select(self.tab_template)
@@ -1355,25 +1683,36 @@ class MergeApp(tk.Tk):
         self.log("info", f"———— 开始{'预览' if kind == 'preview' else '合并导出'} ————")
         files = list(self.files)
         profile_label = self.var_profile_name.get()   # Tk 变量只能主线程读，先取出来
+        payroll_mode = self.payroll_mode
 
         def work() -> None:
             try:
-                if kind == "preview":
-                    result = engine.merge_files(
-                        files, profile, on_log=self._queue_log, on_progress=self._queue_progress,
-                        cancel=self.cancel_event, max_rows_per_file=50)
-                    self.queue.put(("preview_done", result))
+                preview_limit = 50 if kind == "preview" else None
+                if payroll_mode:
+                    payroll_profile, result = payroll.merge(
+                        files, preview_limit=preview_limit, log=self._queue_log,
+                        progress=self._queue_progress, cancel=self.cancel_event)
                 else:
                     result = engine.merge_files(
                         files, profile, on_log=self._queue_log, on_progress=self._queue_progress,
-                        cancel=self.cancel_event)
-                    if result.cancelled:
-                        self.queue.put(("preview_done", result))
-                        return
+                        cancel=self.cancel_event, max_rows_per_file=preview_limit)
+                if kind == "preview" or result.cancelled:
+                    self.queue.put(("preview_done", result, payroll_mode))
+                elif payroll_mode:
+                    self.queue.put(("writing", result.total_rows))
+                    target = (out_dir or OUTPUT_DIR) / (payroll.TITLE + ".xlsx")
+                    self.queue.put(("export_done", result, payroll.write(payroll_profile, result, target)))
+                else:
                     if not result.total_rows:
                         raise engine.MergeError("没有读到可导出的数据，请在运行日志中检查表头和文件错误。")
                     target = engine.resolve_output_name(profile, out_dir or OUTPUT_DIR,
                                                        profile_name=profile_label)
+                    if any(stat.review or not stat.ok for stat in result.stats):
+                        decision = queue.Queue(maxsize=1)
+                        self.queue.put(("review_export", result, decision))
+                        if not decision.get():
+                            self.queue.put(("export_cancelled",))
+                            return
                     self.queue.put(("writing", result.total_rows))
                     written = engine.write_workbook(result.rows, profile, target,
                                                     columns=result.columns)
@@ -1402,8 +1741,15 @@ class MergeApp(tk.Tk):
                     self.set_status(f"正在处理 {done}/{total} 个文件…", busy=True)
                 elif kind == "writing":
                     self.set_status(f"正在写出 {item[1]:,} 条数据…", busy=True)
+                elif kind == "review_export":
+                    item[2].put(self._confirm_export(item[1]))
+                elif kind == "export_cancelled":
+                    self._stop_progress()
+                    self.set_status("已取消导出，可调整模板后再试")
                 elif kind == "preview_done":
-                    self._finish_preview(item[1])
+                    self._finish_preview(item[1], annual=item[2])
+                elif kind == "source_preview_done":
+                    self._finish_source_preview(item[1], item[2], item[3])
                 elif kind == "export_done":
                     self._finish_export(item[1], item[2])
                 elif kind == "failed":
@@ -1413,19 +1759,53 @@ class MergeApp(tk.Tk):
         finally:
             self.after(80, self._poll_queue)
 
+    def _confirm_export(self, result: engine.MergeResult) -> bool:
+        dialog = tk.Toplevel(self)
+        dialog.title("导出前核对")
+        dialog.transient(self)
+        ttk.Label(dialog, text="请核对以下工作表。可以继续导出，或返回调整模板。").pack(
+            anchor="w", padx=12, pady=8)
+        body = ttk.Frame(dialog)
+        body.pack(fill="both", expand=True, padx=12)
+        details = tk.Text(body, wrap="word", width=74, height=15, font=FONT)
+        scroll = ttk.Scrollbar(body, command=details.yview)
+        details.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        details.pack(fill="both", expand=True)
+        for stat in result.stats:
+            notes = stat.review if stat.ok else ["跳过工作表：" + stat.error]
+            if notes:
+                details.insert("end", f"{stat.path}／{stat.sheet}\n" + "\n".join(notes) + "\n\n")
+        details.configure(state="disabled")
+        confirmed = False
+
+        def accept():
+            nonlocal confirmed
+            confirmed = True
+            dialog.destroy()
+
+        bar = ttk.Frame(dialog)
+        bar.pack(fill="x", padx=12, pady=8)
+        ttk.Button(bar, text="返回调整", command=dialog.destroy).pack(side="left")
+        ttk.Button(bar, text="确认导出", command=accept).pack(side="right")
+        dialog.grab_set()
+        self.wait_window(dialog)
+        return confirmed
+
     def _stop_progress(self) -> None:
         self.progress.stop()
         self.progress.configure(mode="determinate")
         self.progress["value"] = 0
         self._busy(False)
+        self.after_idle(self._request_source_preview)
 
     def _stats_text(self, result: engine.MergeResult) -> str:
         dropped = result.total_dropped
         tail = f"（去掉空行/小计/重复 {dropped} 行）" if dropped else ""
         failed = f"　{failed_files} 个文件失败" if (failed_files := result.failed_files) else ""
-        return f"{len(self.files)} 个文件 → {result.total_rows} 行{tail}{failed}"
+        return f"{result.ok_files + result.failed_files} 个文件 → {result.total_rows} 行{tail}{failed}"
 
-    def _finish_preview(self, result: engine.MergeResult) -> None:
+    def _finish_preview(self, result: engine.MergeResult, *, annual: bool = False) -> None:
         self._stop_progress()
         self.result = result
         self.preview_columns = list(result.columns)
@@ -1447,8 +1827,9 @@ class MergeApp(tk.Tk):
             values = [self._format_cell(v) for v in row]
             self.preview_tree.insert("", "end", iid=str(index), values=values)
 
+        limit_label = "整批查重后显示前 50 条年度汇总" if annual else "每文件只读前 50 行"
         self.preview_info.configure(
-            text=f"预览 {len(self.preview_rows)} 行 · {len(self.preview_columns)} 列（每文件只读前 50 行）")
+            text=f"预览 {len(self.preview_rows)} 行 · {len(self.preview_columns)} 列（{limit_label}）")
         self.summary_label.configure(text=self._stats_text(result))
         if result.cancelled:
             self.set_status("已取消")
@@ -1471,7 +1852,7 @@ class MergeApp(tk.Tk):
         if isinstance(value, int):
             return f"{value:,}"
         if isinstance(value, float):
-            return f"{value:,.2f}"
+            return str(value)
         return str(value)
 
     def _text_px(self, text: str) -> int:
@@ -1494,7 +1875,7 @@ class MergeApp(tk.Tk):
         answer = messagebox.askyesno(
             "合并完成",
             f"已完成合并\n\n"
-            f"文件：{len(self.files)} 个\n"
+            f"全部成功的文件：{result.ok_files} 个，含失败工作表的文件：{result.failed_files} 个\n"
             f"结果：{result.total_rows} 行 × {len(result.columns)} 列\n"
             f"输出：{written}\n\n"
             f"现在打开这个文件吗？")
