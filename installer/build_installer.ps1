@@ -21,7 +21,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw '读取发布版本失败' }
     $versionSource = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'Setup.cs')
     if (-not $versionSource.Contains('Version = "' + $version + '"')) { throw '安装器与应用版本不一致' }
-    $null = New-Item -ItemType Directory -Path $stage,$installerDist -Force
+    $null = New-Item -ItemType Directory -Path $stage,$installerDist,$dist -Force
     $binary = Join-Path $stage 'binary'
     $common = @('--noconfirm', '--onedir', '--distpath', $binary, '--specpath', $stage,
                 '--icon', $icon, '--exclude-module', 'numpy', '--exclude-module', 'lxml',
@@ -52,6 +52,11 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $root 'assets\使用说明.txt') -Destination $appDir
     Copy-Item -LiteralPath (Join-Path $root 'assets\使用说明.txt') -Destination $cliDir
+    $license = Join-Path $root 'LICENSE'
+    if (Test-Path -LiteralPath $license -PathType Leaf) {
+        Copy-Item -LiteralPath $license -Destination $appDir
+        Copy-Item -LiteralPath $license -Destination $cliDir
+    }
 
     Write-Host '[2/4] 生成发行压缩包…'
     Add-Type -AssemblyName System.IO.Compression.FileSystem

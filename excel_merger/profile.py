@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any
@@ -92,6 +95,84 @@ class SubtotalRule:
 # ---------------------------------------------------------------- 源文件读取
 
 
+MAX_COLUMN = 16384  # Excel 的 XFD 列
+MAX_ROW = 1048576
+END_MODES = ("auto", "row", "text", "blank", "serial", "sheet")
+
+
+def parse_column(text: str) -> int:
+    """界面输入的列字母或列号转为从 1 开始的列号。"""
+    value = unicodedata.normalize("NFKC", text).strip().upper()
+    number = 0
+    if value.isascii() and value.isdecimal() and len(value) <= 5:
+        number = int(value)
+    elif value.isascii() and value.isalpha() and len(value) <= 3:
+        for char in value:
+            number = number * 26 + ord(char) - ord("A") + 1
+    if not 1 <= number <= MAX_COLUMN:
+        raise ValueError("列位置请填 A 到 XFD 的列字母，或 1 到 16384 的列号。")
+    return number
+
+
+def _parse_row(text: str) -> int:
+    if text.isascii() and text.isdecimal() and len(text) <= 7:
+        number = int(text)
+        if 1 <= number <= MAX_ROW:
+            return number
+    raise ValueError(f"行号请填 1 到 {MAX_ROW} 之间的整数。")
+
+
+def _parse_ranges(text: str, *, columns: bool) -> list[int]:
+    parse = parse_column if columns else _parse_row
+    label = "跳过列" if columns else "跳过行"
+    spans = []
+    for part in re.split(r"[,、;\n]", unicodedata.normalize("NFKC", text)):
+        part = part.strip()
+        if not part:
+            continue
+        ends = re.split(r"[-–—−]", part)
+        if len(ends) > 2 or not all(end.strip() for end in ends):
+            raise ValueError(f"{label}中的范围「{part}」格式不正确。")
+        first, last = parse(ends[0].strip()), parse(ends[-1].strip())
+        if first > last:
+            raise ValueError(f"{label}中的范围「{part}」起点不能大于终点。")
+        spans.append((first, last))
+    # 先排序再展开，重复和交叠的长区间只展开一次。
+    values: list[int] = []
+    for first, last in sorted(spans):
+        if values:
+            first = max(first, values[-1] + 1)
+        values.extend(range(first, last + 1))
+    return values
+
+
+def parse_rows(text: str) -> list[int]:
+    """把 3,5-7 等原表行号转换成升序、无重复的列表。"""
+    return _parse_ranges(text, columns=False)
+
+
+def parse_columns(text: str) -> list[int]:
+    """把 A,C-E,27 等原表列位置转换成从 1 开始的列号列表。"""
+    return _parse_ranges(text, columns=True)
+
+
+def format_ranges(values: Iterable[int], *, columns: bool = False) -> str:
+    """将连续行号或列号压缩为可直接填回界面的区间。"""
+    def label(value: int) -> str:
+        return column_letter(value - 1) if columns else str(value)
+
+    numbers = sorted(set(values))
+    parts = []
+    start = 0
+    for i, number in enumerate(numbers):
+        if i + 1 < len(numbers) and numbers[i + 1] == number + 1:
+            continue
+        first = numbers[start]
+        parts.append(label(first) if first == number else f"{label(first)}-{label(number)}")
+        start = i + 1
+    return ",".join(parts)
+
+
 @dataclass
 class SourceRule:
     header_row: int = 1          # 表头在第几行（1 开始）
@@ -99,7 +180,7 @@ class SourceRule:
     skip_rows: list[int] = field(default_factory=list)   # 绝对行号，跳过
     sheets: Any = "all"          # "all" | ["Sheet1"] | ["*月*"]
     include_hidden_sheets: bool = False
-    stop_column: str = ""        # 这一列一旦不是数字就停止读本表（如"序号"），留空=读到表尾
+    stop_column: str = ""        # 停止标记列的表头名称，如“序号”
     file_types: list[str] = field(
         default_factory=lambda: [".xlsx", ".xlsm", ".xls", ".csv"]
     )
@@ -108,16 +189,101 @@ class SourceRule:
     record_column: str = ""  # 此列为空的行跳过，继续读取下一行
     record_values: list[str] = field(default_factory=list)
     require_formula_results: bool = False
+    start_column: int = 1            # 原表列号，从 1（A 列）开始，含首尾两列
+    end_column: int | None = None    # None 读到最后一列，与 stop_column 无关
+    auto_header: bool = False        # 自动识别的模板须在合并前复核表头布局
+    data_end_row: int | None = None  # 固定末行模式下包含这一行
+    skip_columns: list[int] = field(default_factory=list)  # 原表列号，从 1 开始
+    end_mode: str = "auto"
+    stop_text: str = "合计,总计,负责人签字"
+    blank_count: int = 2
+    skip_hidden_rows: bool = False
+    skip_hidden_columns: bool = False
+    skip_empty_columns: bool = True
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "SourceRule":
-        data = data or {}
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError("模板中的读取设置（source）格式不正确。")
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-        return cls(**{k: v for k, v in data.items() if k in known})
+        rule = cls(**{k: v for k, v in data.items() if k in known})
+        if "end_mode" not in data and rule.stop_column:
+            rule.end_mode = "serial"
+        rule.validate()
+        return rule
 
     @property
     def first_data_row(self) -> int:
         return self.data_start_row or (self.header_row + self.header_depth)
+
+    @property
+    def stop_prefixes(self) -> tuple[str, ...]:
+        return tuple(s.strip() for s in re.split(r"[,，、;；\r\n]", self.stop_text) if s.strip())
+
+    def _validate_columns(self) -> None:
+        if type(self.start_column) is not int or not 1 <= self.start_column <= MAX_COLUMN:
+            raise ValueError(f"起始列须在 A 到 XFD（1 到 {MAX_COLUMN}）之间。")
+        if self.end_column is not None and (
+            type(self.end_column) is not int or not 1 <= self.end_column <= MAX_COLUMN
+        ):
+            raise ValueError(f"末列须在 A 到 XFD（1 到 {MAX_COLUMN}）之间。")
+        if self.end_column is not None and self.end_column < self.start_column:
+            raise ValueError("末列不能在起始列左边。请检查原表的列字母。")
+
+    @property
+    def column_slice(self) -> slice:
+        self._validate_columns()
+        return slice(self.start_column - 1, self.end_column)
+
+    def validate(self) -> None:
+        """在反显列字母、跳过行和工作表之前，先检查手工修改的模板。"""
+        def valid_row(number: Any) -> bool:
+            return type(number) is int and 1 <= number <= MAX_ROW
+
+        self._validate_columns()
+        if not valid_row(self.header_row) or not valid_row(self.header_depth):
+            raise ValueError(f"表头起始行和行数须为 1 到 {MAX_ROW} 之间的整数。")
+        if self.header_row + self.header_depth - 1 > MAX_ROW:
+            raise ValueError("表头超出 Excel 的总行数。")
+        if self.data_start_row is not None:
+            if not valid_row(self.data_start_row) or self.data_start_row < self.header_row + self.header_depth:
+                raise ValueError("数据起始行必须是位于整个表头之后的有效行号。")
+        if not isinstance(self.skip_rows, (list, tuple)) or not all(map(valid_row, self.skip_rows)):
+            raise ValueError(f"跳过行须为 1 到 {MAX_ROW} 之间的行号列表。")
+        if not isinstance(self.skip_columns, (list, tuple)) or not all(
+            type(col) is int and 1 <= col <= MAX_COLUMN for col in self.skip_columns
+        ):
+            raise ValueError(f"跳过列须为 1 到 {MAX_COLUMN} 之间的列号列表。")
+        if self.end_mode not in END_MODES:
+            raise ValueError(f"数据结束方式须为 {'、'.join(END_MODES)} 之一。")
+        if self.data_end_row is not None and not valid_row(self.data_end_row):
+            raise ValueError(f"数据末行须为 1 到 {MAX_ROW} 之间的整数。")
+        if self.end_mode == "row":
+            if self.data_end_row is None:
+                raise ValueError("选择固定末行时，请填写数据末行。")
+            if self.data_end_row < self.first_data_row:
+                raise ValueError("数据末行不能早于数据起始行。")
+        if not isinstance(self.stop_text, str) or (self.end_mode == "text" and not self.stop_prefixes):
+            raise ValueError("请填写停止文字，多个关键词用逗号分隔。")
+        if not valid_row(self.blank_count):
+            raise ValueError(f"连续空行数须为 1 到 {MAX_ROW} 之间的整数。")
+        if self.sheets is not None and not isinstance(self.sheets, str):
+            if not isinstance(self.sheets, (list, tuple)) or not self.sheets or not all(
+                isinstance(name, str) and name.strip() for name in self.sheets
+            ):
+                raise ValueError("工作表须为名称或名称列表。")
+        if not isinstance(self.stop_column, str):
+            raise ValueError("停止标记列请填写表头中的列名，或留空。")
+        if self.end_mode == "serial" and not self.stop_column.strip():
+            raise ValueError("按序号停止时，请填写停止标记列的表头名称。")
+        if not all(isinstance(flag, bool) for flag in (
+            self.skip_hidden_rows, self.skip_hidden_columns, self.skip_empty_columns
+        )):
+            raise ValueError("跳过隐藏行、隐藏列和空列的开关须为 true 或 false。")
+        if not isinstance(self.include_hidden_sheets, bool) or not isinstance(self.auto_header, bool):
+            raise ValueError("包含隐藏工作表和自动识别表头的开关须为 true 或 false。")
 
 
 # ---------------------------------------------------------------- 输出设置
@@ -212,12 +378,10 @@ class MergeProfile:
             if col.field in seen:
                 problems.append(f"输出列名重复：{col.field}")
             seen.add(col.field)
-        if self.source.header_row < 1:
-            problems.append("表头行号必须 ≥ 1。")
-        if self.source.header_depth < 1:
-            problems.append("表头行数必须 ≥ 1。")
-        if self.source.first_data_row < self.source.header_row + self.source.header_depth:
-            problems.append("数据起始行必须在整个表头之后。")
+        try:
+            self.source.validate()
+        except ValueError as exc:
+            problems.append(str(exc))
         if self.dedupe.enabled and self.dedupe.keys:
             missing = [k for k in self.dedupe.keys if k not in seen]
             if missing:
@@ -246,6 +410,8 @@ DEFAULT_PROFILE = MergeProfile(
 
 def column_letter(index: int) -> str:
     """0 -> A, 25 -> Z, 26 -> AA"""
+    if type(index) is not int or index < 0:
+        raise ValueError("列号须从 1 开始。")
     letters = ""
     index += 1
     while index:

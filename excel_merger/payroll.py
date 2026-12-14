@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.cell.cell import ERROR_CODES
 
 from . import engine
@@ -41,18 +41,7 @@ def sheet_choices(files):
     for file in files:
         path = Path(file)
         try:
-            if path.suffix.lower() == ".xls":
-                import xlrd
-                with xlrd.open_workbook(str(path), on_demand=True) as book:
-                    names = [n for n, state in zip(book.sheet_names(), book._sheet_visibility) if state == 0]
-            elif path.suffix.lower() in (".xlsx", ".xlsm"):
-                book = load_workbook(path, read_only=True)
-                try:
-                    names = [ws.title for ws in book.worksheets if ws.sheet_state == "visible"]
-                finally:
-                    book.close()
-            else:
-                return ()
+            names = engine.list_sheet_names(path)
         except Exception:
             # A damaged or encrypted book goes through normal file diagnostics.
             return ()
