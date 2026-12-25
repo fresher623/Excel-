@@ -14,7 +14,10 @@ from pathlib import Path
 
 from . import APP_NAME, __version__, engine, payroll
 from .offline import enforce_offline
-from .profile import END_MODES, MergeProfile, SourceRule, parse_column, parse_columns, parse_rows
+from .profile import (AGGREGATIONS, AGGREGATION_LABELS, END_MODES, GroupRule, MergeProfile, SourceRule,
+                       parse_column, parse_columns, parse_rows)
+
+AGGREGATION_CODES = {code: code for code in AGGREGATIONS} | {label: code for code, label in AGGREGATION_LABELS.items()}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,7 +47,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stop-text", help="遇到以指定文字开头的行停止，多个关键词用逗号分隔")
     parser.add_argument("--blank-count", type=int, help="遇到连续多少个空行时停止")
     parser.add_argument("--stop-column", help="停止标记列的表头名称，例如 序号，该列非数字时停止")
-    parser.add_argument("--preview", type=int, default=None, help="只处理每个文件的前 N 行，用于检查")
+    parser.add_argument("--preview", type=int, default=None, help="每文件取前 N 行，按姓名汇总时取整批汇总的前 N 行")
+    parser.add_argument("--summarize-names", action="store_true",
+                        help="本次按姓名汇总数值，暂停模板的按列去重（旧写法，等同于按「姓名」列分组）")
+    parser.add_argument("--group", action="store_true",
+                        help="使用模板保存的分组汇总配置（依据列和各列聚合方式）")
+    parser.add_argument("--group-by", metavar="列名", action="append", default=None,
+                        help="按指定列分组，多列用逗号分隔，可重复；未指定时沿用模板保存的依据列")
+    parser.add_argument("--agg", metavar="列名=方式", action="append", default=None,
+                        help="指定某一列的聚合方式：sum、count、average、max、min、first、merge 或中文名，可重复")
+    parser.add_argument("--remove-identical", action="store_true",
+                        help="本次清洗业务列完全相同的明细（不看表头上方的年月），可先清洗再分组汇总")
     parser.add_argument("--dedupe", metavar="列名", default=None, help="按指定列去重（逗号分隔多列）")
     parser.add_argument("--quiet", action="store_true", help="不打印每条日志")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -73,6 +86,15 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
     args = build_parser().parse_args(argv)
+    batch_options = args.summarize_names or args.remove_identical or args.group or args.group_by or args.agg
+    if batch_options and (args.make_template or not args.template or args.dedupe is not None):
+        print("本次按姓名汇总、清洗完全相同的数据或分组汇总请用 -t 指定模板，"
+              "不能同时使用 --make-template 或 --dedupe。", file=sys.stderr)
+        return 2
+    if args.summarize_names and (args.group or args.group_by or args.agg):
+        print("--summarize-names 是按「姓名」列汇总的旧写法，不能和 --group、--group-by、--agg 同时使用。",
+              file=sys.stderr)
+        return 2
     try:
         options = _source_options(args)
     except ValueError as exc:
@@ -160,13 +182,45 @@ def main(argv: list[str] | None = None) -> int:
         profile.dedupe.enabled = True
         profile.dedupe.keys = [k.strip() for k in args.dedupe.split(",") if k.strip()]
 
+    if batch_options and profile.dedupe.enabled:
+        log("info", "本次暂停模板的按列去重。")
+        profile.dedupe.enabled = False
+
+    group = None
+    if args.group or args.group_by or args.agg:
+        group = GroupRule(keys=list(profile.group.keys), aggregations=dict(profile.group.aggregations))
+        if args.group_by:
+            keys = [k.strip() for item in args.group_by for k in item.replace("，", ",").split(",") if k.strip()]
+            group.keys = list(dict.fromkeys(keys))
+        chosen = []
+        for item in args.agg or []:
+            name, sep, method = item.partition("=")
+            code = AGGREGATION_CODES.get(method.strip().lower()) if sep else None
+            if not sep or not name.strip() or code is None:
+                print(f"--agg 的写法应为「列名=方式」，方式可用：{'、'.join(AGGREGATION_LABELS)}。", file=sys.stderr)
+                return 2
+            chosen.append(name.strip())
+            group.aggregations[name.strip()] = code
+        if not group.keys:
+            group.keys = [engine.default_group_key(profile.columns)]
+        on_keys = [name for name in chosen if name in group.keys]
+        if on_keys:
+            print(f"「{'、'.join(on_keys)}」是汇总依据列，不能设置聚合方式。", file=sys.stderr)
+            return 2
+        if group.keys:
+            log("info", f"本次按「{'」＋「'.join(group.keys)}」分组汇总。")
     problems = profile.validate()
     if problems:
         print("模板有问题：\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
 
-    result = engine.merge_files(
-        files, profile, on_log=log, max_rows_per_file=args.preview)
+    try:
+        result = engine.merge_files(
+            files, profile, on_log=log, max_rows_per_file=args.preview,
+            summarize_names=args.summarize_names, remove_identical=args.remove_identical, group=group)
+    except engine.MergeError as exc:
+        print(f"合并失败：{exc}", file=sys.stderr)
+        return 1
 
     if profile.source.auto_header and result.failed_files:
         print("自动模板有文件未通过校验，未生成部分结果。请核对表头或分批处理。", file=sys.stderr)

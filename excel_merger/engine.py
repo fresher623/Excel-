@@ -13,7 +13,8 @@ import re
 import threading
 import unicodedata
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -28,8 +29,10 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.styles.stylesheet import apply_stylesheet
 from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.worksheet._read_only import ReadOnlyWorksheet
+from openpyxl.worksheet._reader import WorkSheetParser
 
-from .profile import ColumnSpec, MergeProfile, SourceRule, column_letter
+from .profile import (AGGREGATIONS, AGGREGATION_LABELS, TYPE_LABELS, ColumnSpec, DedupeRule, GroupRule,
+                       MergeProfile, SourceRule, allowed_aggregations, column_letter)
 
 # ---------------------------------------------------------------- 常量
 
@@ -46,6 +49,7 @@ BLANK_TOKENS = {"", "-", "—", "--", "/", "N/A", "NA", "null", "NULL", "无数�
 
 SOURCE_COLUMN_CHOICES = ("来源文件名", "来源工作表", "来源路径", "合并时间")
 SUPPORTED_SUFFIXES = (".xlsx", ".xlsm", ".xls", ".csv")
+HEADER_SCAN_ROWS = 12
 SOURCE_PREVIEW_ROWS = 30
 SOURCE_PREVIEW_COLUMNS = 48
 SOURCE_PREVIEW_METADATA_BYTES = 16 * 1024 * 1024
@@ -406,10 +410,41 @@ def list_sheet_names(path: Path, include_hidden: bool = False) -> tuple[str, ...
         reader.archive.close()
 
 
-def _select_sheets(workbook, rule) -> list[Any]:
+def _xlsx_sheet_empty(sheet) -> bool:
+    """只探测少量实际存储的行，不把选区外的数据或未缓存的公式误判为空。"""
+    with sheet._get_source() as stream:
+        rows = WorkSheetParser(stream, sheet._shared_strings, data_only=False).parse()
+        for count, (_, cells) in enumerate(rows, 1):
+            if count > HEADER_SCAN_ROWS or any(not is_blank(cell["value"]) for cell in cells):
+                return False
+    return True
+
+
+def _xls_sheet_empty(sheet) -> bool:
+    if sheet.nrows > HEADER_SCAN_ROWS:
+        return False
+    return all(is_blank(value) for i in range(sheet.nrows) for value in sheet.row_values(i))
+
+
+def _nonempty_sheets(path, sheets, selection, is_empty):
+    """全表模式只跳过已确认空白的页签。超出探测范围时仍按原规则校验。"""
+    found = False
+    for name, sheet in sheets:
+        if is_empty(sheet):
+            if selection not in (None, "", "all", "*", ["*"], ("*",)):
+                raise MergeError(f"{path.name}／{name}：指定的工作表为空，请选择有数据的工作表。")
+            continue
+        found = True
+        yield name, sheet
+    if not found:
+        raise MergeError(f"{path.name}：所选工作表均为空，请选择有数据的工作表。")
+
+
+def _select_sheets(path, workbook, rule) -> list[Any]:
     sheets = {ws.title: ws for ws in workbook.worksheets}
     names = _sheet_names([(name, ws.sheet_state != "visible") for name, ws in sheets.items()], rule)
-    return [sheets[name] for name in names]
+    selected = ((name, sheets[name]) for name in names)
+    return [ws for _, ws in _nonempty_sheets(path, selected, rule.sheets, _xlsx_sheet_empty)]
 
 
 def _sheet_names(available, rule):
@@ -504,7 +539,7 @@ def _fill_header_groups(levels, first, columns, merges):
 
 
 def _combine_header_rows(rows, rule, merges=None, *, hidden_rows=(), omitted=None, probe=False):
-    """将表头和数据切到同一列范围，保留原始行号。原表预览单独读取。"""
+    """将表头和数据切到同一列范围，保留原始行号及表头上方的跨列标题。"""
     columns = rule.column_slice
     bounded = columns.start != 0 or columns.stop is not None
     if omitted is None:
@@ -529,6 +564,10 @@ def _combine_header_rows(rows, rule, merges=None, *, hidden_rows=(), omitted=Non
             if not first <= number <= last:
                 continue
             row = ()
+        if number < first and not probe:
+            # 标题可能从 A 列合并至最右侧。只选 B 列以后的数据时也要看得到年月。
+            yield number, row[:columns.stop]
+            continue
         if rule.header_depth > 1 and first <= number <= last:
             levels.append(list(row[:columns.stop]))
             if number < last:
@@ -598,8 +637,8 @@ def _open_xls(path, rule, *, probe=False):
         available = [(name, visibility != 0) for name, visibility in
                      zip(book.sheet_names(), book._sheet_visibility)]
         sources = []
-        for name in _sheet_names(available, rule):
-            sheet = book.sheet_by_name(name)
+        candidates = ((name, book.sheet_by_name(name)) for name in _sheet_names(available, rule))
+        for name, sheet in _nonempty_sheets(path, candidates, rule.sheets, _xls_sheet_empty):
             spans = _xls_spans(sheet, rule.header_row, rule.header_row + rule.header_depth - 1)
             hidden = ({i + 1 for i, info in sheet.rowinfo_map.items() if info.hidden}
                       if rule.skip_hidden_rows else set())
@@ -640,7 +679,7 @@ def open_sources(path: Path, profile: MergeProfile, *, inspect_formulas: bool = 
     workbook = load_workbook(path, read_only=True, data_only=True)
     formula_book = None
     try:
-        sheets = _select_sheets(workbook, profile.source)
+        sheets = _select_sheets(path, workbook, rule)
         if inspect_formulas:
             formula_book = load_workbook(path, read_only=True, data_only=False)
     except Exception:
@@ -715,16 +754,16 @@ class _PreviewWorksheet(ReadOnlyWorksheet):
 def read_source_preview(path: Path, patterns: tuple[str, ...] = (), selected: str = "",
                         include_hidden: bool = False) -> SourcePreview:
     """Read the original top-left block of one worksheet, leaving merge rules unapplied."""
-    def choose(names):
+    def choose(names, load, is_empty):
         if not names:
             raise MergeError("该文件没有可预览的工作表。")
         if selected in names:
-            return selected
-        for pattern in patterns:
-            for name in names:
-                if fnmatch.fnmatch(name, pattern):
-                    return name
-        return names[0]
+            candidates, selection = (selected,), (selected,)
+        else:
+            matches = [name for pattern in patterns for name in names if fnmatch.fnmatch(name, pattern)]
+            candidates, selection = (matches, patterns) if matches else (names, "all")
+        sheets = ((name, load(name)) for name in candidates)
+        return next(_nonempty_sheets(path, sheets, selection, is_empty))
 
     def sample(rows):
         display_rows = []
@@ -755,8 +794,7 @@ def read_source_preview(path: Path, patterns: tuple[str, ...] = (), selected: st
         with xlrd.open_workbook(str(path), on_demand=True, ragged_rows=True) as book:
             names = tuple(name for name, state in zip(book.sheet_names(), book._sheet_visibility)
                           if include_hidden or state == 0)
-            name = choose(names)
-            sheet = book.sheet_by_name(name)
+            name, sheet = choose(names, book.sheet_by_name, _xls_sheet_empty)
             rows = ([_xls_cell_value(cell, book.datemode, xlrd)
                      for cell in sheet.row_slice(i, 0, SOURCE_PREVIEW_COLUMNS)]
                     for i in range(min(sheet.nrows, SOURCE_PREVIEW_ROWS)))
@@ -776,18 +814,25 @@ def read_source_preview(path: Path, patterns: tuple[str, ...] = (), selected: st
                   if rel.Type.endswith("/worksheet") and rel.target in reader.valid_files
                   and (include_hidden or sheet.state == "visible")}
         names = tuple(sheets)
-        name = choose(names)
         reader.read_strings()
         apply_stylesheet(reader.archive, reader.wb)
-        sheet = _PreviewWorksheet(reader.wb, name, sheets[name], reader.shared_strings)
-        rows = sheet.iter_rows(max_row=SOURCE_PREVIEW_ROWS, max_col=SOURCE_PREVIEW_COLUMNS,
-                               values_only=True)
-        try:
-            display_rows = sample(rows)
-            width = max((i for row in display_rows for i, value in enumerate(row, 1) if value), default=0)
-            return SourcePreview(names, name, [row[:width] for row in display_rows])
-        finally:
-            rows.close()
+
+        def read_preview(name):
+            sheet = _PreviewWorksheet(reader.wb, name, sheets[name], reader.shared_strings)
+            rows = sheet.iter_rows(max_row=SOURCE_PREVIEW_ROWS, max_col=SOURCE_PREVIEW_COLUMNS,
+                                   values_only=True)
+            try:
+                window = list(islice(rows, SOURCE_PREVIEW_ROWS))
+            finally:
+                rows.close()
+            # 正常预览只读一次。仅当左上角窗口空白时，再核对原始单元格。
+            if all(is_blank(value) for row in window for value in row) and _xlsx_sheet_empty(sheet):
+                return None
+            return sample(window)
+
+        name, display_rows = choose(names, read_preview, lambda rows: rows is None)
+        width = max((i for row in display_rows for i, value in enumerate(row, 1) if value), default=0)
+        return SourcePreview(names, name, [row[:width] for row in display_rows])
     finally:
         reader.archive.close()
 
@@ -952,8 +997,12 @@ class MergeResult:
     logs: list[tuple[str, str]] = field(default_factory=list)
     columns: list[str] = field(default_factory=list)
     dedup_removed: int = 0
+    cross_period_removed: int = 0   # 被清洗的相同明细中，标题年月与保留明细不同的条数
+    group_keys: list[str] = field(default_factory=list)   # 分组汇总的依据列
+    ungrouped_count: int = 0                             # 缺少汇总依据、逐条保留的明细数
     cancelled: bool = False
     coercion: CoercionStats = field(default_factory=CoercionStats)
+    group_count: int | None = None
 
     @property
     def total_rows(self) -> int:
@@ -975,6 +1024,195 @@ class MergeResult:
 # ---------------------------------------------------------------- 合并主流程
 
 
+def _leaf_name(spec: ColumnSpec) -> str:
+    return normalize_header(spec.field.split(" / ")[-1])
+
+
+def name_column(columns: Sequence[ColumnSpec]) -> int | None:
+    """仅使用一个明确的姓名列，避免混用申请人、审核人等不同角色。"""
+    matches = [i for i, spec in enumerate(columns) if _leaf_name(spec) == "姓名"]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _serial_column(spec: ColumnSpec) -> bool:
+    return _looks_like_stop_header(spec.field) or _leaf_name(spec) == "行号"
+
+
+_AMOUNT_LABELS = {"年", "月", "日", "年月", "年份", "年度", "月份", "日期", "批次", "身份证", "手机号"}
+_AMOUNT_SUFFIXES = ("编号", "编码", "工号", "学号", "账号", "卡号", "证号", "代码")
+
+
+def default_aggregation(spec: ColumnSpec) -> str:
+    """与旧版一致：序号重新编号，数字相加，其余保留不同内容。"""
+    if _serial_column(spec):
+        return "renumber"
+    leaf = _leaf_name(spec)
+    if spec.type in ("int", "number") and leaf not in _AMOUNT_LABELS and not leaf.endswith(_AMOUNT_SUFFIXES):
+        return "sum"
+    return "merge"
+
+
+def default_group_key(columns: Sequence[ColumnSpec]) -> str:
+    """默认依据列：有唯一「姓名」列时沿用旧版，否则取第一列。"""
+    index = name_column(columns)
+    if index is not None:
+        return columns[index].field
+    return columns[0].field if columns else ""
+
+
+def _key_part(value: Any) -> tuple[str, Any]:
+    """分组键的一部分：区分是否、数字、日期和文本，避免 True 与 1 混为一谈。"""
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, (int, float, Decimal)):
+        return ("number", value)
+    if isinstance(value, dt.datetime):
+        return ("datetime", value)
+    if isinstance(value, dt.date):
+        return ("date", value)
+    return ("text", value) if isinstance(value, str) else ("other", _hashable(value))
+
+
+class _GroupSummary:
+    """按首次出现顺序累计，预览只保留前 N 组的值，但会读完全部明细。"""
+
+    def __init__(self, columns: Sequence[ColumnSpec], rule: GroupRule, limit: int | None):
+        fields = [spec.field for spec in columns]
+        missing = [key for key in rule.keys if key not in fields]
+        if missing:
+            raise MergeError(f"汇总依据列「{'、'.join(missing)}」不在输出列里，请检查字段映射。")
+        if not rule.keys:
+            raise MergeError("请至少选择一个汇总依据列。")
+        self.columns = list(columns)
+        self.keys = list(rule.keys)
+        self.key_indices = [fields.index(key) for key in rule.keys]
+        self.methods: list[str] = []
+        for index, spec in enumerate(columns):
+            if index in self.key_indices:
+                self.methods.append("key")
+                continue
+            if _serial_column(spec):
+                self.methods.append("renumber")
+                continue
+            method = rule.aggregations.get(spec.field) or default_aggregation(spec)
+            if method not in AGGREGATIONS:
+                raise MergeError(f"「{spec.field}」的聚合方式「{method}」无法识别。")
+            if method not in allowed_aggregations(spec.type):
+                options = "、".join(AGGREGATION_LABELS[m] for m in allowed_aggregations(spec.type))
+                raise MergeError(f"「{spec.field}」是{TYPE_LABELS.get(spec.type, spec.type)}列，"
+                                 f"不能{AGGREGATION_LABELS[method]}；可选：{options}。")
+            self.methods.append(method)
+        self.limit = limit
+        self.groups: dict[tuple, int] = {}
+        self.rows: list[list[Any]] = []
+        self.count = 0
+        self.ungrouped = 0
+
+    def _decimal(self, index: int, value: Any) -> Decimal:
+        try:
+            amount = Decimal(str(value))
+            if not amount.is_finite():
+                raise InvalidOperation
+        except InvalidOperation as exc:
+            field = self.columns[index].field if index < len(self.columns) else f"第 {index + 1} 列"
+            raise MergeError(f"「{field}」含有无法累加的值，请检查数字列的默认值。") from exc
+        return amount
+
+    def add(self, row: list[Any]) -> None:
+        parts: list[tuple[str, Any]] | None = []
+        for column in self.key_indices:
+            value = row[column]
+            if is_blank(value):
+                parts = None
+                break
+            parts.append(_key_part(value))
+        if parts is None:
+            # 缺少汇总依据的明细不能认定属于同一组，逐条保留。
+            index = self.count
+            self.count += 1
+            self.ungrouped += 1
+            if self.limit is None or index < self.limit:
+                self.rows.append([None] * len(row))
+        else:
+            key = tuple(parts)
+            index = self.groups.get(key)
+            if index is None:
+                index = self.count
+                self.count += 1
+                self.groups[key] = index
+                if self.limit is None or index < self.limit:
+                    self.rows.append([None] * len(row))
+        if index >= len(self.rows):
+            return
+        target = self.rows[index]
+        for i, value in enumerate(row):
+            method = self.methods[i] if i < len(self.methods) else "merge"
+            if method == "renumber":
+                target[i] = index + 1
+            elif method == "count":
+                target[i] = (target[i] or 0) + 1
+            elif is_blank(value):
+                continue
+            elif method == "key":
+                target[i] = value
+            elif method == "sum":
+                target[i] = self._decimal(i, value) + (target[i] or 0)
+            elif method == "average":
+                total, seen = target[i] if isinstance(target[i], list) else [Decimal(0), 0]
+                target[i] = [total + self._decimal(i, value), seen + 1]
+            elif method in ("max", "min"):
+                current = target[i]
+                if current is None:
+                    target[i] = value
+                else:
+                    try:
+                        better = value > current if method == "max" else value < current
+                    except TypeError as exc:
+                        field = self.columns[i].field if i < len(self.columns) else f"第 {i + 1} 列"
+                        raise MergeError(f"「{field}」含有无法比较的值，请检查这一列的数据类型。") from exc
+                    if better:
+                        target[i] = value
+            elif method == "first":
+                if target[i] is None:
+                    target[i] = value
+            else:
+                # 文本、年月和来源按出现顺序保留不同的值。
+                if target[i] is None:
+                    target[i] = value
+                elif target[i] != value:
+                    if not isinstance(target[i], dict):
+                        target[i] = {target[i]: None}
+                    target[i][value] = None
+
+    def _average(self, index: int, total: Decimal, seen: int) -> int | float | None:
+        if not seen:
+            return None
+        spec = self.columns[index] if index < len(self.columns) else None
+        places = spec.decimals if spec is not None and spec.decimals is not None else 6
+        value = (total / seen).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+        return int(value) if value == value.to_integral_value() else float(value)
+
+    def finish(self, result: MergeResult, log: LogFn) -> None:
+        for row in self.rows:
+            for i, value in enumerate(row):
+                if isinstance(value, Decimal):
+                    row[i] = int(value) if value == value.to_integral_value() else float(value)
+                elif isinstance(value, list):
+                    row[i] = self._average(i, *value)
+                elif isinstance(value, dict):
+                    row[i] = "；".join(str(v) for v in value)
+                    if len(row[i]) > 32767:
+                        raise MergeError(f"汇总后「{result.columns[i]}」超过单元格长度上限，请缩小汇总范围。")
+        result.rows = self.rows
+        result.group_count = self.count
+        result.group_keys = list(self.keys)
+        result.ungrouped_count = self.ungrouped
+        if self.ungrouped:
+            log("warn", f"有 {self.ungrouped} 条明细缺少汇总依据（{'、'.join(self.keys)}），已逐条保留。")
+        log("ok", f"按「{'」＋「'.join(self.keys)}」分组汇总得到 {self.count} 行，"
+                   f"清洗完全相同的明细 {result.dedup_removed} 条。")
+
+
 def merge_files(
     paths: Iterable[str | Path],
     profile: MergeProfile,
@@ -982,11 +1220,33 @@ def merge_files(
     on_progress: ProgressFn | None = None,
     cancel: threading.Event | None = None,
     max_rows_per_file: int | None = None,
+    *,
+    summarize_names: bool = False,
+    remove_identical: bool = False,
+    group: GroupRule | None = None,
 ) -> MergeResult:
-    """按模板合并多个文件。"""
+    """按模板合并多个文件。group 优先于 summarize_names；后者是按「姓名」列汇总的旧写法。"""
     file_list = [Path(p) for p in paths]
     result = MergeResult()
     log = on_log or (lambda level, msg: result.logs.append((level, msg)))
+
+    if group is None and summarize_names:
+        index = name_column(profile.columns)
+        if index is None:
+            raise MergeError("按姓名汇总需要唯一的「姓名」输出列，请在格式模板中核对列名。")
+        group = GroupRule(keys=[profile.columns[index].field])
+    if group is not None:
+        for name in group.aggregations:
+            if name in group.keys:
+                log("warn", f"「{name}」是汇总依据列，已忽略它的聚合方式。")
+    summary = _GroupSummary(profile.columns, group, max_rows_per_file) if group is not None else None
+    if summary is not None or remove_identical:
+        if profile.dedupe.enabled:
+            log("info", "本次使用预览栏的处理方式，已暂停模板的按列去重。")
+        # 本次选项优先，防止模板先按姓名去重，丢掉同名的不同明细。
+        profile = replace(profile, dedupe=DedupeRule(enabled=remove_identical))
+        if remove_identical and all(_serial_column(spec) for spec in profile.columns):
+            raise MergeError("请至少保留一个序号以外的业务列，再清洗完全相同的数据。")
 
     field_names = [c.field for c in profile.columns]
     header_fields = field_names + list(profile.output.add_source_columns)
@@ -998,6 +1258,7 @@ def merge_files(
         if profile.dedupe.enabled else []
     )
     seen: dict[tuple, int] = {}
+    kept_periods: dict[tuple, tuple] = {}
 
     for file_no, path in enumerate(file_list):
         if cancel is not None and cancel.is_set():
@@ -1025,7 +1286,7 @@ def merge_files(
             result.stats.append(FileStat(path=path, ok=False, error=f"无法打开：{exc}"))
             continue
 
-        remaining = max_rows_per_file
+        remaining = None if summary else max_rows_per_file
         try:
             for source in sources:
                 if cancel is not None and cancel.is_set():
@@ -1035,14 +1296,27 @@ def merge_files(
                     break
                 stat = _merge_one_sheet(
                     source, profile, result, log,
-                    key_indices, seen, remaining,
+                    key_indices, seen, remaining, remove_identical=remove_identical,
+                    kept_periods=kept_periods,
                 )
                 result.stats.append(stat)
+                if summary:
+                    # 只纳入成功读取的工作表。失败表由 _merge_one_sheet 撤销去重键和明细。
+                    for row in result.rows:
+                        summary.add(row)
+                    result.rows.clear()
                 if remaining is not None:
                     remaining -= stat.rows_out + stat.dropped_dup
         finally:
             closer()
 
+    if summary and not result.cancelled:
+        summary.finish(result, log)
+    elif remove_identical:
+        log("info", f"已清洗 {result.dedup_removed} 条完全相同的明细。")
+    if result.cross_period_removed:
+        log("warn", f"⚠ 其中 {result.cross_period_removed} 条与保留明细的标题年月不同，"
+                     "已按本次选择只保留先读到的一条。")
     if result.coercion.failed:
         log("warn", f"⚠ 有 {result.coercion.summary()} 的值无法按模板类型识别，已填默认值")
     if on_progress:
@@ -1154,6 +1428,9 @@ def _merge_one_sheet(
     key_indices: list[int],
     seen: dict[tuple, int],
     max_rows_per_file: int | None,
+    *,
+    remove_identical: bool = False,
+    kept_periods: dict[tuple, tuple] | None = None,
 ) -> FileStat:
     stat = FileStat(path=source.path, sheet=source.sheet)
     rule = profile.source
@@ -1161,12 +1438,18 @@ def _merge_one_sheet(
     plans: list[ColumnPlan] | None = None
     started = len(result.rows)
     added_keys: list[tuple] = []
+    added_periods: list[tuple] = []
     replaced_rows: dict[int, list[Any]] = {}
     coercion = CoercionStats()
+    periods: set[str] = set()
+    cross_period = 0
 
     def rollback() -> None:
         for key in added_keys:
             del seen[key]
+        if kept_periods is not None:
+            for key in added_periods:
+                kept_periods.pop(key, None)
         for index, original in replaced_rows.items():
             result.rows[index] = original
         del result.rows[started:]
@@ -1177,6 +1460,8 @@ def _merge_one_sheet(
     try:
         for row_no, row in source.rows:
             if row_no < rule.header_row:
+                if remove_identical:
+                    periods.update(_title_periods(row))
                 continue
             if row_no == rule.header_row:
                 if rule.auto_header and rule.header_signature and header_signature(row) != rule.header_signature:
@@ -1195,6 +1480,15 @@ def _merge_one_sheet(
                 break
         if plans is None:
             raise MergeError(f"第 {rule.header_row} 行没有任何表头内容")
+        compared = [plan for plan in plans if not _serial_column(plan.spec)] if remove_identical else []
+        incomplete = any(not plan.matched for plan in compared)
+        if incomplete:
+            log("warn", f"{label}：缺少用于比对的业务列，本表保留全部明细，不去重。")
+        person = name_column(profile.columns) if remove_identical else None
+        period_key = tuple(sorted(periods))
+        if period_key:
+            log("info", f"{label}：表头上方写有 {'、'.join(period_key)}；"
+                           "本次清洗只比较业务列是否完全相同，不区分年月。")
         serial_plan = None
         if rule.end_mode == "auto" and rule.stop_column:
             serial_plan = next((p for p in plans if p.matched and p.spec.type == "int"
@@ -1218,11 +1512,23 @@ def _merge_one_sheet(
                 stat.dropped_empty += 1
                 continue
 
-            if profile.dedupe.enabled:
-                key = _dedupe_key(merged, key_indices) if key_indices else tuple(map(_hashable, merged[: len(profile.columns)]))
+            # 缺表头、缺少公式结果或姓名为空时，不能认定两条明细属于同一笔。
+            uncertain = remove_identical and (incomplete or source.missing_formula_cache or
+                                              (person is not None and is_blank(merged[person])))
+            if profile.dedupe.enabled and not uncertain:
+                if remove_identical:
+                    # 在取整、日期转换、默认值填充前比对。是否清洗由使用者决定，不看表头上方的年月。
+                    key = _detail_key(values, compared, profile.trim_text)
+                elif key_indices:
+                    key = _dedupe_key(merged, key_indices)
+                else:
+                    key = tuple(map(_hashable, merged[:len(profile.columns)]))
                 if key in seen:
                     result.dedup_removed += 1
                     stat.dropped_dup += 1
+                    if (remove_identical and kept_periods is not None
+                            and kept_periods.get(key, period_key) != period_key):
+                        cross_period += 1
                     if profile.dedupe.keep == "last":
                         index = seen[key]
                         if index < started:
@@ -1233,6 +1539,9 @@ def _merge_one_sheet(
                     continue
                 seen[key] = len(result.rows)
                 added_keys.append(key)
+                if kept_periods is not None:
+                    kept_periods[key] = period_key
+                    added_periods.append(key)
 
             result.rows.append(merged)
             stat.rows_out += 1
@@ -1262,6 +1571,10 @@ def _merge_one_sheet(
         log("warn", f"{label}：{note}")
     if coercion.failed:
         stat.review.append(f"类型转换失败，已填默认值：{coercion.summary()}")
+    if cross_period:
+        result.cross_period_removed += cross_period
+        log("warn", f"⚠ {label}：{cross_period} 条明细与已保留的明细完全相同，"
+                     "但表头上方的年月不同，已按本次选择只保留先读到的一条。")
     log("ok", f"✓ {label}：{stat.rows_out} 行入表")
     return stat
 
@@ -1321,6 +1634,37 @@ def _hashable(value: Any) -> Any:
     return str(value) if isinstance(value, (list, dict, set)) else value
 
 
+_MONTHS = "一 二 三 四 五 六 七 八 九 十 十一 十二".split()
+_TITLE_PERIOD = re.compile(
+    r"(?<!\d)(\d{4})(?:年(0?[1-9]|1[0-2]|十[一二]?|[一二三四五六七八九])月|[-./](0?[1-9]|1[0-2])(?!\d))"
+)
+
+
+def _title_periods(row: Sequence[Any]) -> Iterator[str]:
+    """月报可能只在表头上方标注年月。清洗时用于提示本批存在月份标注。"""
+    for value in row:
+        if isinstance(value, dt.date):
+            yield value.strftime("%Y-%m")
+        elif isinstance(value, str):
+            text = "".join(unicodedata.normalize("NFKC", value).split())
+            for year, month, numeric in _TITLE_PERIOD.findall(text):
+                number = _MONTHS.index(month) + 1 if month in _MONTHS else int(month or numeric)
+                yield f"{year}-{number:02d}"
+
+
+def _detail_key(values: Sequence[Any], plans: Sequence[ColumnPlan], trim: bool) -> tuple:
+    key = []
+    for plan in plans:
+        index = plan.source_index
+        value = values[index] if index is not None and index < len(values) else None
+        if isinstance(value, str) and trim and plan.spec.trim:
+            value = value.strip()
+        if isinstance(value, bool):
+            value = (bool, value)  # 区分 True 和 1、False 和 0
+        key.append(None if value == "" else value)
+    return tuple(key)
+
+
 def _dedupe_key(row: Sequence[Any], indices: Sequence[int]) -> tuple:
     return tuple(_hashable(row[i]) if i < len(row) else None for i in indices)
 
@@ -1372,9 +1716,6 @@ def _looks_like_stop_header(header: Any) -> bool:
     if not text:
         return False
     return text.startswith("序号") or text in STOP_COLUMN_NAMES
-
-
-HEADER_SCAN_ROWS = 12
 
 
 def _has_subheaders(parent: dict[int, Any], child: dict[int, Any], spans: Callable) -> bool:

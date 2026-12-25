@@ -2,15 +2,15 @@
 
 把多份**同格式**的 Excel 或 CSV 文件按列名对齐，按文件顺序合并成一张标准表，导出为 `.xlsx`。Windows 发行版可离线使用，无需安装 Python 或 Office。
 
-## 下载 v1.10.0
+## 下载 v1.12.0
 
 | Windows 版本 | 使用方法 |
 | --- | --- |
-| [安装版（推荐）](https://github.com/fresher623/Excel-/releases/download/v1.10.0/ExcelMerger-v1.10.0-Windows-Setup.exe) | 运行安装程序，安装后从开始菜单打开「Excel 合并助手」 |
-| [免安装版](https://github.com/fresher623/Excel-/releases/download/v1.10.0/ExcelMerger-v1.10.0-Windows-Portable.zip) | 完整解压 ZIP，双击文件夹内的 `Excel合并助手.exe` |
-| [命令行版](https://github.com/fresher623/Excel-/releases/download/v1.10.0/ExcelMerger-v1.10.0-Windows-CLI.zip) | 完整解压 ZIP，在程序目录运行 `.\Excel合并助手-命令行.exe --help`，适合批处理和计划任务 |
+| [安装版（推荐）](https://github.com/fresher623/Excel-/releases/download/v1.12.0/ExcelMerger-v1.12.0-Windows-Setup.exe) | 运行安装程序，安装后从开始菜单打开「Excel 合并助手」 |
+| [免安装版](https://github.com/fresher623/Excel-/releases/download/v1.12.0/ExcelMerger-v1.12.0-Windows-Portable.zip) | 完整解压 ZIP，双击文件夹内的 `Excel合并助手.exe` |
+| [命令行版](https://github.com/fresher623/Excel-/releases/download/v1.12.0/ExcelMerger-v1.12.0-Windows-CLI.zip) | 完整解压 ZIP，在程序目录运行 `.\Excel合并助手-命令行.exe --help`，适合批处理和计划任务 |
 
-**v1.10.0** 可在原表上拖动框选表头或数据区，跳过指定行列，并按序号、文字或空行等条件停止读取。查看 [发布说明](https://github.com/fresher623/Excel-/releases/tag/v1.10.0)、[功能与验收范围](docs/需求与改进计划.md) 和 [开发与打包指南](docs/开发与打包指南.md)。
+**v1.12.0** 把「按姓名汇总」升级为可自定义依据列和多列组合的「分组汇总」，并新增「本次清洗完全相同的数据」。查看 [发布说明](https://github.com/fresher623/Excel-/releases/tag/v1.12.0)、[功能与验收范围](docs/需求与改进计划.md) 和 [开发与打包指南](docs/开发与打包指南.md)。
 
 ---
 
@@ -33,6 +33,8 @@ python tests\offline_check.py
 5. 点「合并并导出」，选择输出位置。如果有跳过的文件或工作表，在「⑤ 运行日志」查看原因。
 
 合并顺序 = 文件列表的顺序，可以用 ↑↓ 调整。
+
+**把同类明细合并成一行**。在窗口顶部勾选「启用分组汇总」，在「汇总依据」里选一列；点「高级汇总设置」可勾选多个依据列，并为每个数据列选择求和、计数、平均值、最大值、最小值、保留首个值或文本合并。依据列和聚合方式随模板保存。勾选「本次清洗完全相同的数据」时，业务列完全相同的明细只留先读到的一条。
 
 **教师工资年度汇总**。添加原版 `.xls` 或 `.xlsx`，在文件列表上方用「选择工作表」切换同批文件共有的工资表。默认选中表四「教师月工资发放花名表」。表一至表三按月度行合并，表五按人员明细合并。选择表四后，程序从首行读取「单位（盖章）」及标题年月，按单位、完整姓名和年份合计工资，一行对应一个人的一个年度。输出列出已计入月份及各月来源。相同单位、姓名和年月的明细一致时只计一次，金额或岗位不一致时会提示来源并暂停导出。可用 `python -m excel_merger.cli -o 汇总.xlsx 一月.xls 二月.xlsx` 在命令行汇总。
 
@@ -149,7 +151,7 @@ python -m excel_merger.cli --make-template "samples\表头兼容测试\05_只取
 python -m excel_merger.cli -t templates\示例-订单汇总.json -o output samples\*.xlsx
 ```
 
-`--preview 100` 只处理每个文件前 100 行做检查，`--dedupe 订单号` 直接按某列去重。
+`--preview 100` 只处理每个文件前 100 行做检查，`--dedupe 订单号` 直接按某列去重。按模板合并时可加 `--group-by 月份,部门` 指定分组依据列、`--agg 金额=平均值` 指定某一列的聚合方式，或用 `--group` 沿用模板保存的配置；`--summarize-names` 是按「姓名」列汇总的旧写法。
 
 ## 5. 已知边界
 
@@ -173,8 +175,8 @@ python -m excel_merger.cli -t templates\示例-订单汇总.json -o output sampl
 | 方式 | 发给对方的文件 | 体验 |
 |---|---|---|
 | **安装包（推荐）** | `安装包\Excel合并助手-安装程序.exe` | 双击 → 选位置 → 开始安装；自动建**开始菜单 + 桌面快捷方式**，控制面板「应用和功能」里能卸载 |
-| 免安装版 | `dist\Excel合并助手-v1.10.0.zip` | 完整解压后运行 |
-| 命令行版 | `dist\Excel合并助手-命令行-v1.10.0.zip` | 给批处理/计划任务 |
+| 免安装版 | `dist\Excel合并助手-v1.12.0.zip` | 完整解压后运行 |
+| 命令行版 | `dist\Excel合并助手-命令行-v1.12.0.zip` | 给批处理/计划任务 |
 
 安装包的行为：
 
@@ -230,7 +232,7 @@ main_cli.py            命令行版入口（打包用）
 启动 Excel 合并助手.bat  双击启动（源码方式）
 安装包/                安装程序
 dist/                 免安装版、命令行版和历史版本
-  Excel合并助手-v1.10.0.zip    免安装版压缩包
+  Excel合并助手-v1.12.0.zip    免安装版压缩包
 installer/             安装程序的 C# 源码 + 构建脚本（不依赖 Inno Setup）
 samples/               演示用样例表格
 templates/             模板存放处
@@ -250,6 +252,11 @@ python tests\offline_check.py
 python tests\header_compat_check.py
 python tests\range_check.py
 python tests\source_selection_ui_check.py
+python tests\empty_sheets_check.py
+python tests\name_merge_check.py
+python tests\batch_options_ui_check.py
+python tests\group_summary_check.py
+python tests\group_options_ui_check.py
 ```
 
 `smoke.py` 会生成样例数据、跑完整合并流程，并回读输出文件校验表头样式、冻结窗格、日期/金额格式。

@@ -213,6 +213,22 @@ class RangeCLI(unittest.TestCase):
         self.assertEqual(merged.failed_files, 0, merged.logs)
         self.assertEqual([row[:3] for row in merged.rows], [["乙", 12, 30]])
 
+    def test_batch_options_are_exclusive_with_dedupe_and_not_saved(self):
+        path = self.folder / "工时.csv"
+        path.write_text("姓名,课时\n林青,2\n林青,2\n周明,4\n林青,1\n", encoding="utf-8-sig")
+        self.run_cli("--make-template", path, "-o", self.template)
+        original = self.template.read_bytes()
+        for clean, hours in ((False, 5), (True, 3)):
+            output = self.folder / f"结果{clean}.xlsx"
+            args = ["--summarize-names", "--preview", 1]
+            if clean:
+                args.append("--remove-identical")
+            self.run_cli("-t", self.template, "-o", output, *args, path)
+            self.assertEqual(self.read_rows(output)[1:], [("林青", hours, path.name)])
+        self.run_cli("-t", self.template, "--dedupe", "姓名", "--remove-identical", path, expected=2)
+        self.run_cli("--make-template", path, "-o", self.template, "--summarize-names", expected=2)
+        self.assertEqual(self.template.read_bytes(), original)
+
     def test_invalid_settings_do_not_create_template(self):
         common = ("--make-template", self.folder / "样例.csv", "-o", self.template)
         errors = self.run_cli(*common, "--data-start-row", "5", "--end-row", "4", expected=1)

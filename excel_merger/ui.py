@@ -23,12 +23,15 @@ from . import APP_NAME, __version__
 from . import engine, payroll
 from .offline import enforce_offline, is_offline
 from .profile import (
+    AGGREGATION_LABELS,
     COLUMN_TYPES,
     TYPE_LABELS,
     ColumnSpec,
     DedupeRule,
+    GroupRule,
     MergeProfile,
     SubtotalRule,
+    allowed_aggregations,
     column_letter,
     parse_column,
     parse_columns,
@@ -99,6 +102,8 @@ TEMPLATE_HELP = {
     "数据清洗": (
         ("去掉首尾空格", "清理文字开头和结尾的空格，文字中间的空格会保留。"),
         ("删除空行", "跳过整行为空或合并后的业务列全为空的行。数字 0 会保留。"),
+        ("本次清洗完全相同的数据", "在窗口顶部勾选。比较所选业务列，忽略序号和附加来源列；完全相同就只留一条，不看表头上方的年月。可单独使用，也可先清洗再分组汇总。顶部任一选项开启后，模板的跨文件去重暂停，清空文件后恢复。"),
+        ("分组汇总", "在窗口顶部勾选「启用分组汇总」并选择汇总依据列，可在「高级汇总设置」里勾选多列。依据列和各列的聚合方式随模板保存，是否启用属于本次选项。"),
         ("跨文件去重", "按输出列名填写去重依据，多个列用逗号分隔，例如「工号,年月」。留空时比较整行业务列。重复可出现在同一文件或不同文件。"),
         ("保留第一条 / 保留最后一条", "遇到相同的去重键，按文件列表、工作表及行的读取顺序，保留最早或最后读到的一条。需要保留不同月份时，请把年月也放进去重键。"),
         ("跳过小计行", "检查读取范围内每行前六列的文字。如果以填写的关键词开头，就跳过该行。多个关键词用逗号分隔，例如「合计,小计」。"),
@@ -317,6 +322,9 @@ class MergeApp(tk.Tk):
         self.payroll_sheet: str | None = None
         self.preview_rows: list[list[Any]] = []
         self.preview_columns: list[str] = []
+        self.group_keys: list[str] = []          # 分组汇总的依据列，按输出列顺序
+        self.group_aggs: dict[str, str] = {}     # 与默认不同的聚合方式，随模板保存
+        self.group_notice = ""                   # 依据列或聚合方式被自动调整时的提示
         self.source_preview_files: tuple[Path, ...] = ()
         self.source_preview_scope: tuple | None = None
         self.source_preview_override = ""
@@ -453,14 +461,223 @@ class MergeApp(tk.Tk):
         tk.Label(header, text="按模板批量合并 Excel 和 CSV", bg=CARD, fg=MUTED,
                  font=FONT_SMALL).grid(row=1, column=1, sticky="nw", pady=(0, 12))
 
+        options = tk.Frame(header, bg=CARD)
+        options.grid(row=0, column=2, rowspan=2, padx=(8, 20))
+        self.var_group_enabled = tk.BooleanVar(value=False)
+        self.var_remove_identical = tk.BooleanVar(value=False)
+        self.var_group_key = tk.StringVar(value="")
+        self.group_button = ttk.Checkbutton(
+            options, text="启用分组汇总", variable=self.var_group_enabled, command=self._batch_options_changed)
+        self.identical_button = ttk.Checkbutton(
+            options, text="本次清洗完全相同的数据", variable=self.var_remove_identical,
+            command=self._batch_options_changed)
+        self.group_button.grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.identical_button.grid(row=0, column=1, sticky="w")
+        key_row = tk.Frame(options, bg=CARD)
+        key_row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        tk.Label(key_row, text="汇总依据", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        self.group_key_box = ttk.Combobox(key_row, textvariable=self.var_group_key, state="readonly", width=16)
+        self.group_key_box.pack(side="left", padx=(6, 4))
+        self.group_key_box.bind("<<ComboboxSelected>>", self._group_key_selected)
+        self.group_more = tk.Label(key_row, text="", bg=CARD, fg=MUTED, font=FONT_SMALL)
+        self.group_more.pack(side="left", padx=(0, 4))
+        self.group_settings_button = ttk.Button(
+            key_row, text="高级汇总设置…", style="Small.TButton", command=self._show_group_settings)
+        self.group_settings_button.pack(side="left")
+        self.batch_hint = tk.Label(options, bg=CARD, fg=MUTED, font=FONT_SMALL, anchor="w", width=40)
+        self.batch_hint.grid(row=2, column=0, columnspan=2, sticky="w", pady=(3, 0))
+
         self.btn_preview = ttk.Button(header, text="预览前 50 行", style="Ghost.TButton",
                                       command=self.start_preview)
-        self.btn_preview.grid(row=0, column=2, rowspan=2, padx=(0, 10), pady=18)
+        self.btn_preview.grid(row=0, column=3, rowspan=2, padx=(0, 10), pady=18)
         self.btn_merge = ttk.Button(header, text="合并并导出", style="Accent.TButton",
                                     command=self.start_export)
-        self.btn_merge.grid(row=0, column=3, rowspan=2, padx=(0, 18), pady=18)
+        self.btn_merge.grid(row=0, column=4, rowspan=2, padx=(0, 18), pady=18)
 
         tk.Frame(header, bg=BORDER, height=1).place(relx=0, rely=1, relwidth=1, y=-1)
+
+    def _sync_batch_options(self) -> None:
+        ready = bool(self.files and self.column_specs) and not self.payroll_mode
+        has_key = ready and bool(self.group_keys)
+        if not ready:
+            self.var_remove_identical.set(False)
+            self.var_group_enabled.set(False)
+        busy = self.btn_preview.instate(["disabled"])
+        active = has_key and not busy
+        self.group_button.configure(state="normal" if active else "disabled")
+        self.group_key_box.configure(
+            state="readonly" if active and self.var_group_enabled.get() else "disabled")
+        self.group_settings_button.configure(state="normal" if active else "disabled")
+        self.identical_button.configure(state="normal" if ready and not busy else "disabled")
+        if self.payroll_mode:
+            hint = "表四按年度汇总，自动核对同月重复"
+        elif not ready:
+            hint = "添加文件并确认输出列后可选"
+        elif self.var_group_enabled.get():
+            keys = "＋".join(f"「{key}」" for key in self.group_keys)
+            if self.var_remove_identical.get():
+                hint = f"先清洗相同明细，再按{keys}分组"
+            elif self.group_aggs:
+                hint = f"按{keys}分组，已自定义 {len(self.group_aggs)} 列的聚合方式"
+            else:
+                hint = f"按{keys}分组：数值相加，文本保留不同内容"
+        elif self.var_remove_identical.get():
+            hint = "业务列完全相同只留一条，不看标题年月"
+        elif self.var_dedupe.get():
+            hint = "按模板去重，勾选上方任一项可替代"
+        else:
+            hint = "逐行保留明细，清空文件后重置选项"
+        self.batch_hint.configure(text=shorten(hint, 40))
+
+    def _batch_options_changed(self) -> None:
+        refresh = bool(self.preview_columns) and self.notebook.select() == str(self.tab_preview)
+        self._sync_batch_options()
+        self._clear_result()
+        if refresh:
+            self.start_preview()
+        else:
+            self.set_status("本次合并方式已更新，请预览核对。")
+
+    def _group_key_selected(self, _event=None) -> None:
+        picked = self.var_group_key.get()
+        if picked and picked != (self.group_keys[0] if self.group_keys else ""):
+            # 顶部下拉框是单列快捷选择；多列组合在「高级汇总设置」里勾选。
+            self.group_keys = [picked]
+            self.group_notice = ""
+            self._sync_group_controls()
+            self._batch_options_changed()
+
+    def _sync_group_controls(self) -> None:
+        """列变化后刷新可选字段；失效的依据列和聚合方式恢复默认并提示。"""
+        fields = [spec.field for spec in self.column_specs]
+        kept = [key for key in self.group_keys if key in fields]
+        dropped = [key for key in self.group_keys if key not in fields]
+        if not kept and fields:
+            kept = [engine.default_group_key(self.column_specs)]
+        if dropped:
+            self._note_group_change(f"汇总依据列「{'、'.join(dropped)}」已不在输出列里，"
+                                    f"已改为「{kept[0] if kept else '无'}」，请检查字段映射。")
+        self.group_keys = kept
+        allowed = {spec.field: allowed_aggregations(spec.type) for spec in self.column_specs}
+        for name in list(self.group_aggs):
+            if name not in allowed or self.group_aggs[name] not in allowed[name]:
+                del self.group_aggs[name]
+                self._note_group_change(f"「{name}」的聚合方式已不可用，已恢复默认。")
+        self.group_key_box.configure(values=fields)
+        self.var_group_key.set(kept[0] if kept else "")
+        self.group_more.configure(text=f"＋{len(kept) - 1} 列" if len(kept) > 1 else "")
+
+    def _note_group_change(self, message: str) -> None:
+        """依据列或聚合方式被自动调整时，同时写日志、状态栏和预览说明。"""
+        self.group_notice = f"{self.group_notice}；{message}" if self.group_notice else message
+        self.log("warn", message)
+        self.set_status(message)
+
+    def _show_group_settings(self) -> None:
+        dialog = self._open_group_dialog()
+        if dialog is not None:
+            self.wait_window(dialog)
+
+    def _open_group_dialog(self) -> tk.Toplevel | None:
+        """高级汇总设置：勾选一个或多个依据列，并为其余列选择聚合方式。"""
+        if not self.column_specs:
+            return None
+        dialog = tk.Toplevel(self)
+        dialog.title("高级汇总设置")
+        dialog.transient(self)
+        dialog.configure(bg=CARD)
+        tk.Label(dialog, bg=CARD, fg=TEXT, font=FONT, justify="left", anchor="w",
+                 text="勾选作为汇总依据的列，可多选；只有这些列都相同的明细才合并。\n"
+                      "其余列选择聚合方式。默认与旧版一致：数字相加，文本保留不同内容，序号重新编号。").pack(
+            fill="x", padx=16, pady=(14, 8))
+        body = tk.Frame(dialog, bg=CARD)
+        body.pack(fill="both", expand=True, padx=(16, 8), pady=(0, 8))
+        canvas = tk.Canvas(body, bg=CARD, highlightthickness=0, height=200)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=CARD)
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.configure(yscrollcommand=scroll.set)
+        dialog.bind("<MouseWheel>", lambda event: canvas.yview_scroll(-int(event.delta / 120), "units"))
+        reverse = {label: code for code, label in AGGREGATION_LABELS.items()}
+        entries = []
+        for row, spec in enumerate(self.column_specs):
+            is_key = tk.BooleanVar(value=spec.field in self.group_keys)
+            ttk.Checkbutton(inner, text=spec.field, variable=is_key).grid(
+                row=row, column=0, sticky="w", pady=3)
+            tk.Label(inner, text=TYPE_LABELS.get(spec.type, spec.type), bg=CARD, fg=MUTED,
+                     font=FONT_SMALL).grid(row=row, column=1, sticky="w", padx=(12, 0))
+            default = engine.default_aggregation(spec)
+            methods = allowed_aggregations(spec.type)
+            current = self.group_aggs.get(spec.field, default)
+            box = ttk.Combobox(inner, state="readonly", width=12,
+                               values=[AGGREGATION_LABELS[method] for method in methods])
+            box.set(AGGREGATION_LABELS[current if current in methods else default])
+            box.grid(row=row, column=2, sticky="w", padx=(12, 0))
+            entries.append((spec, is_key, box, default))
+        inner.grid_columnconfigure(0, weight=1)
+
+        def refresh(*_args) -> None:
+            for spec, is_key, box, default in entries:
+                if is_key.get():
+                    box.configure(state="disabled")
+                    box.set("分组依据")
+                elif default == "renumber":
+                    box.configure(state="disabled")
+                    box.set("重新编号")
+                else:
+                    box.configure(state="readonly")
+                    if box.get() not in reverse:
+                        box.set(AGGREGATION_LABELS[default])
+
+        for _spec, is_key, _box, _default in entries:
+            is_key.trace_add("write", refresh)
+        refresh()
+
+        def reset() -> None:
+            for spec, is_key, box, default in entries:
+                if not is_key.get() and default != "renumber":
+                    box.set(AGGREGATION_LABELS[default])
+
+        def apply() -> None:
+            keys = [spec.field for spec, is_key, _box, _default in entries if is_key.get()]
+            if not keys:
+                messagebox.showwarning("请选择汇总依据", "请至少勾选一列作为汇总依据。", parent=dialog)
+                return
+            aggregations = {}
+            for spec, is_key, box, default in entries:
+                if spec.field in keys or default == "renumber":
+                    continue
+                method = reverse.get(box.get(), default)
+                if method != default:
+                    aggregations[spec.field] = method
+            self.group_keys = keys
+            self.group_aggs = aggregations
+            self.group_notice = ""
+            dialog.destroy()
+            self._sync_group_controls()
+            self._batch_options_changed()
+
+        bar = tk.Frame(dialog, bg=CARD)
+        bar.pack(fill="x", padx=16, pady=(0, 14))
+        ttk.Button(bar, text="恢复默认聚合", style="Small.TButton", command=reset).pack(side="left")
+        ttk.Button(bar, text="取消", style="Small.TButton", command=dialog.destroy).pack(side="right")
+        ttk.Button(bar, text="确定", style="Small.TButton", command=apply).pack(side="right", padx=(0, 8))
+        dialog.entries = entries
+        dialog.apply = apply
+        # 按实际排版后的高度决定是否需要滚动条，避免高分屏下最后几行被裁掉。
+        dialog.update_idletasks()
+        content_height = inner.winfo_reqheight() + 4
+        canvas.configure(width=max(520, inner.winfo_reqwidth() + 4), height=min(430, content_height))
+        if content_height > 430:
+            scroll.pack(side="right", fill="y")
+        dialog.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_reqwidth()) // 2
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - dialog.winfo_reqheight()) // 2)
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+        dialog.grab_set()
+        return dialog
 
     # ------------------------------------------------------------ 文件页
 
@@ -826,7 +1043,7 @@ class MergeApp(tk.Tk):
         ttk.Checkbutton(trim_row, text="去掉首尾空格", variable=self.var_trim).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(trim_row, text="删除空行", variable=self.var_drop_empty).pack(side="left")
 
-        ttk.Checkbutton(inner, text="跨文件去重", variable=self.var_dedupe).grid(
+        ttk.Checkbutton(inner, text="跨文件去重", variable=self.var_dedupe, command=self._batch_options_changed).grid(
             row=1, column=0, sticky="w", pady=2)
         dedupe_tail = tk.Frame(inner, bg=CARD)
         dedupe_tail.grid(row=1, column=1, columnspan=3, sticky="w", padx=(6, 0), pady=2)
@@ -1347,6 +1564,10 @@ class MergeApp(tk.Tk):
         text.tag_configure("section", font=FONT_BOLD, foreground=TEXT, spacing1=9)
         sections = (
             ("第一次合并", "先添加同格式文件，条数可以不同。程序会先找历史模板，再尝试自动识别。打开「格式模板」，看蓝色区域的行、列范围，再检查输出列。确认第一条数据没有丢失后再导出。"),
+            ("把同类明细合并成一行", "在窗口顶部勾选「启用分组汇总」，在「汇总依据」里选一列。模板有「姓名」列时默认选它，否则选第一列。同组的数字和整数项目逐列相加，备注和来源保留不同内容。缺少依据的明细单独列出。"),
+            ("多列组合和聚合方式", "点「高级汇总设置」可以勾选多个依据列，只有这些列都相同的明细才合并。还可以为每个数据列选择求和、计数、平均值、最大值、最小值、保留首个值或文本合并。依据列和聚合方式会随模板保存。"),
+            ("两笔相同的数值怎么算", "例如同一个人有两行完全相同的 292，勾选「本次清洗完全相同的数据」只计 292，不勾选则汇总为 584。即使两行分别写在标题为 2026年一月 和 2026年二月 的表里，勾选后也只计 292，并在日志和状态栏标明清洗了几条标题年月不同的相同明细。如果两份表确实是两个月的真实记录，请不要勾选。"),
+            ("本次选项", "清洗时比较所选业务列，忽略序号和附加来源列。两项都勾选时先清洗再汇总。勾选任一项会暂停模板里的「跨文件去重」。选项不写入模板，清空文件后重置。"),
             ("选择工资工作表", "添加原版工资工作簿后，可在文件列表上方选择要处理的工作表。表四按单位、姓名和年份汇总，并检查同月重复。"),
             ("单行和多行表头", "表头就是写列名的行，不含报表大标题。只有一行列名时，起始和结束填同一个行号。第 3 行是收入和支出，第 4 行各有金额时，起始行填 3，结束行填 4。点「按范围生成」，会得到「收入 / 金额」和「支出 / 金额」。不同层数的文件请分批。"),
             ("原表框选", "点「原表框选」，切换到目标工作表。拖动选中列名所在区域，点「设为表头」，返回格式模板点「按范围生成」。原表最多预览 30 行、48 列，超出时可手动填行号和列字母。"),
@@ -1355,7 +1576,7 @@ class MergeApp(tk.Tk):
             ("只取中间几列", "例如 A、B 是备注，H 后面是另一张表，起始列填 C、结束列填 G，再点「自动识别」。它会保留选定的列范围，重新寻找表头。也可以用数字 3 和 7。"),
             ("清洗和排版", "点「数据清洗」调整去重、跳过小计等选项。点「输出设置」调整文件名、来源列和排版。"),
             ("换一批文件", "先在「选择文件」点「清空」，再添加下一批。旧格式会自动找回已保存的模板。匹配到多份模板时，按提示选择。也可以点「格式模板 → 查找历史模板」手动搜索当前批次。"),
-            ("预览并导出", "点「预览前 50 行」，核对数据后点「合并并导出」。普通表格每份预览最多 50 条；工资年度汇总先核对整批数据，再显示前 50 条汇总结果。"),
+            ("预览并导出", "点「预览前 50 行」，核对数据后点「合并并导出」。明细预览每份最多读 50 条。分组汇总或工资年度汇总会先读取整批数据，再显示前 50 条汇总结果。"),
             ("课时费表单示例", "标题和单位占前两行时，表头选第 3 行，在「高级读取」中选「序号中断停止」，列名填「序号」。身份证号、银行账号选文本。可以用自带的课时费模板，或从样表生成后保存。"),
             ("遇到错误", "到「运行日志」查看失败的文件、工作表和原因。表格结构不一致时，按格式分批处理。常用模板点「保存」后，下次便可自动匹配。"),
         )
@@ -1424,6 +1645,7 @@ class MergeApp(tk.Tk):
         self.btn_merge.configure(state=state)
         self.btn_preview.configure(state=state)
         self.sheet_selector.configure(state="disabled" if busy else "readonly")
+        self._sync_batch_options()
 
     # -------------------------------------------------------------- 文件
 
@@ -1483,6 +1705,7 @@ class MergeApp(tk.Tk):
 
     def refresh_file_tree(self) -> None:
         self._clear_result()
+        self._sync_batch_options()
         self.source_preview_loaded = None
         self.file_tree.delete(*self.file_tree.get_children())
         for index, path in enumerate(self.files, start=1):
@@ -1548,6 +1771,7 @@ class MergeApp(tk.Tk):
 
     def _apply_profile(self, profile: MergeProfile) -> None:
         self._clear_result()
+        self.group_notice = ""
         self.payroll_mode = False
         self.annual_panel.grid_remove()
         self.source_preview_override = ""
@@ -1557,6 +1781,9 @@ class MergeApp(tk.Tk):
         self.sheet_selector.set("")
         self.profile = profile
         self.column_specs = [ColumnSpec.from_dict(c.to_dict()) for c in profile.columns]
+        fields = {spec.field for spec in self.column_specs}
+        self.group_keys = [key for key in profile.group.keys if key in fields]
+        self.group_aggs = {name: method for name, method in profile.group.aggregations.items() if name in fields}
         self.var_profile_name.set(profile.profile_name)
         self._apply_range(profile.source)
         sheets = profile.source.sheets
@@ -1782,6 +2009,7 @@ class MergeApp(tk.Tk):
                 keys=keys,
                 keep="last" if self.var_dedupe_keep.get() == "保留最后一条" else "first",
             ),
+            group=GroupRule(keys=list(self.group_keys), aggregations=dict(self.group_aggs)),
             subtotal=SubtotalRule(
                 enabled=self.var_subtotal.get(),
                 patterns=[p.strip() for p in self.var_subtotal_words.get().replace("，", ",").split(",") if p.strip()],
@@ -1803,6 +2031,10 @@ class MergeApp(tk.Tk):
         return profile
 
     def _refresh_column_tree(self) -> None:
+        self._sync_group_controls()
+        self._sync_batch_options()
+        if self.result is not None:
+            self._clear_result()
         self.column_label.configure(text=f"输出列  ·  {len(self.column_specs)} 列")
         for name, values in (("field", [c.field for c in self.column_specs]),
                              ("match", ["; ".join(c.match) for c in self.column_specs])):
@@ -1919,6 +2151,8 @@ class MergeApp(tk.Tk):
             if profile.dedupe.enabled or profile.dedupe != self.profile.dedupe:
                 generated.dedupe = profile.dedupe
 
+        # 重新生成列定义时保留当前选择的依据列和聚合方式，仍然有效的部分继续生效。
+        generated.group = GroupRule(keys=list(self.group_keys), aggregations=dict(self.group_aggs))
         self._apply_profile(generated)
         self.template_path = None
         self.template_path_label.configure(text="新模板，未保存")
@@ -2031,6 +2265,7 @@ class MergeApp(tk.Tk):
             return
         self._apply_profile(profile)
         self.payroll_mode = sheet == payroll.SHEET
+        self._sync_batch_options()
         if self.payroll_mode:
             self.annual_panel.grid()
             self.annual_panel.tkraise()
@@ -2126,16 +2361,26 @@ class MergeApp(tk.Tk):
 
     # -------------------------------------------------------------- 任务
 
-    def start_preview(self) -> None:
-        if self.source_preview_task or (self.worker and self.worker.is_alive()):
-            return
+    def _job_profile(self) -> MergeProfile | None:
         profile = self._checked_profile()
-        if profile is None:
-            return
-        problems = [] if self.payroll_mode else profile.validate()
+        if profile is None or self.payroll_mode:
+            return profile
+        # 本次操作会暂停按列去重。旧模板的去重键可能已被移除，不应阻止本次预览和导出。
+        current = profile
+        if self.var_group_enabled.get() or self.var_remove_identical.get():
+            current = replace(profile, dedupe=DedupeRule(enabled=False))
+        problems = current.validate()
         if problems:
             messagebox.showwarning("模板不完整", "\n".join(problems))
             self.notebook.select(self.tab_template)
+            return None
+        return profile
+
+    def start_preview(self) -> None:
+        if self.source_preview_task or (self.worker and self.worker.is_alive()):
+            return
+        profile = self._job_profile()
+        if profile is None:
             return
         if not self.files:
             messagebox.showinfo("还没有文件", "请先添加要合并的表格文件。")
@@ -2145,13 +2390,8 @@ class MergeApp(tk.Tk):
     def start_export(self) -> None:
         if self.source_preview_task or (self.worker and self.worker.is_alive()):
             return
-        profile = self._checked_profile()
+        profile = self._job_profile()
         if profile is None:
-            return
-        problems = [] if self.payroll_mode else profile.validate()
-        if problems:
-            messagebox.showwarning("模板不完整", "\n".join(problems))
-            self.notebook.select(self.tab_template)
             return
         if not self.files:
             messagebox.showinfo("还没有文件", "请先添加要合并的表格文件。")
@@ -2203,6 +2443,9 @@ class MergeApp(tk.Tk):
         files = list(self.files)
         profile_label = self.var_profile_name.get()   # Tk 变量只能主线程读，先取出来
         payroll_mode = self.payroll_mode
+        remove_identical = self.var_remove_identical.get()
+        group = (GroupRule(keys=list(self.group_keys), aggregations=dict(self.group_aggs))
+                 if self.var_group_enabled.get() else None)
 
         def work() -> None:
             try:
@@ -2214,7 +2457,8 @@ class MergeApp(tk.Tk):
                 else:
                     result = engine.merge_files(
                         files, profile, on_log=self._queue_log, on_progress=self._queue_progress,
-                        cancel=self.cancel_event, max_rows_per_file=preview_limit)
+                        cancel=self.cancel_event, max_rows_per_file=preview_limit,
+                        remove_identical=remove_identical, group=group)
                 if kind == "preview" or result.cancelled:
                     self.queue.put(("preview_done", result, payroll_mode))
                 elif payroll_mode:
@@ -2279,7 +2523,7 @@ class MergeApp(tk.Tk):
         except queue.Empty:
             pass
         finally:
-            self.after(80, self._poll_queue)
+            self._poll_timer = self.after(80, self._poll_queue)
 
     def _confirm_export(self, result: engine.MergeResult) -> bool:
         dialog = tk.Toplevel(self)
@@ -2321,11 +2565,26 @@ class MergeApp(tk.Tk):
         self._busy(False)
         self.after_idle(self._request_source_preview)
 
+    @staticmethod
+    def _group_label(result: engine.MergeResult) -> str:
+        return "＋".join(f"「{key}」" for key in result.group_keys)
+
     def _stats_text(self, result: engine.MergeResult) -> str:
-        dropped = result.total_dropped
-        tail = f"（去掉空行/小计/重复 {dropped} 行）" if dropped else ""
         failed = f"　{failed_files} 个文件失败" if (failed_files := result.failed_files) else ""
-        return f"{result.ok_files + result.failed_files} 个文件 → {result.total_rows} 行{tail}{failed}"
+        files = result.ok_files + result.failed_files
+        cleaned = ""
+        if result.dedup_removed or self.var_remove_identical.get():
+            cleaned = f" · 清洗相同明细 {result.dedup_removed} 条"
+            if result.cross_period_removed:
+                cleaned += f"（{result.cross_period_removed} 条标题年月不同）"
+        if result.group_count is not None:
+            details = sum(s.rows_out for s in result.stats) + result.dedup_removed
+            loose = f" · {result.ungrouped_count} 条缺少依据已逐条保留" if result.ungrouped_count else ""
+            return (f"{files} 个文件 · {details} 条明细{cleaned}"
+                    f" → 按{self._group_label(result)}分组汇总 {result.group_count} 行{loose}{failed}")
+        dropped = result.total_dropped - result.dedup_removed
+        tail = f" · 去掉空行/小计 {dropped} 行" if dropped else ""
+        return f"{files} 个文件 → {result.total_rows} 行{tail}{cleaned}{failed}"
 
     def _finish_preview(self, result: engine.MergeResult, *, annual: bool = False) -> None:
         self._stop_progress()
@@ -2350,6 +2609,17 @@ class MergeApp(tk.Tk):
             self.preview_tree.insert("", "end", iid=str(index), values=values)
 
         limit_label = "整批查重后显示前 50 条年度汇总" if annual else "每文件只读前 50 行"
+        if result.group_count is not None:
+            details = sum(s.rows_out for s in result.stats) + result.dedup_removed
+            limit_label = (f"整批按{self._group_label(result)}分组汇总：汇总前 {details} 条明细"
+                           f" → 汇总后 {result.group_count} 行，最多显示前 50 行")
+        if self.var_remove_identical.get():
+            scope = "整批" if result.group_count is not None else "预览样本"
+            limit_label += f"，{scope}清洗完全相同的明细 {result.dedup_removed} 条"
+            if result.cross_period_removed:
+                limit_label += f"（{result.cross_period_removed} 条标题年月不同）"
+        if self.group_notice:
+            limit_label += f"；{self.group_notice}"
         self.preview_info.configure(
             text=f"预览 {len(self.preview_rows)} 行 · {len(self.preview_columns)} 列（{limit_label}）")
         self.summary_label.configure(text=self._stats_text(result))
@@ -2394,10 +2664,14 @@ class MergeApp(tk.Tk):
             self.log("warn", f"⚠ {result.failed_files} 个文件处理失败，请查看日志")
         self.progress["value"] = 100
 
+        detail = ""
+        if result.group_count is not None or self.var_remove_identical.get():
+            detail = self._stats_text(result) + "\n"
         answer = messagebox.askyesno(
             "合并完成",
             f"已完成合并\n\n"
             f"全部成功的文件：{result.ok_files} 个，含失败工作表的文件：{result.failed_files} 个\n"
+            f"{detail}"
             f"结果：{result.total_rows} 行 × {len(result.columns)} 列\n"
             f"输出：{written}\n\n"
             f"现在打开这个文件吗？")
@@ -2429,6 +2703,7 @@ class MergeApp(tk.Tk):
 
     def _on_close(self) -> None:
         self.cancel_event.set()
+        self.after_cancel(self._poll_timer)
         try:
             self.drop.uninstall()      # 先摘掉拖放钩子，避免窗口销毁后回调野指针
         except Exception:

@@ -92,6 +92,53 @@ class SubtotalRule:
         return cls(**{k: v for k, v in data.items() if k in known})
 
 
+# ---------------------------------------------------------------- 分组汇总
+
+AGGREGATIONS = ("sum", "count", "average", "max", "min", "first", "merge")
+AGGREGATION_LABELS = {
+    "sum": "求和",
+    "count": "计数",
+    "average": "平均值",
+    "max": "最大值",
+    "min": "最小值",
+    "first": "保留首个值",
+    "merge": "文本合并",
+}
+NUMERIC_TYPES = ("number", "int", "percent")
+TEMPORAL_TYPES = ("date", "datetime")
+
+
+def allowed_aggregations(column_type: str) -> tuple[str, ...]:
+    """按列类型限制聚合方式：文本和是否列不做数值或日期比较。"""
+    if column_type in NUMERIC_TYPES:
+        return AGGREGATIONS
+    if column_type in TEMPORAL_TYPES:
+        return ("count", "max", "min", "first", "merge")
+    return ("count", "first", "merge")
+
+
+@dataclass
+class GroupRule:
+    """分组汇总：按哪些输出列分组，其余列怎么聚合。"""
+
+    keys: list[str] = field(default_factory=list)
+    aggregations: dict[str, str] = field(default_factory=dict)   # 输出列名 → AGGREGATIONS 之一
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "GroupRule":
+        if not isinstance(data, dict):
+            return cls()
+        raw_keys = data.get("keys")
+        keys = ([k.strip() for k in raw_keys if isinstance(k, str) and k.strip()]
+                if isinstance(raw_keys, (list, tuple)) else [])
+        raw_aggs = data.get("aggregations")
+        aggregations = ({str(name).strip(): str(method).strip()
+                         for name, method in raw_aggs.items()
+                         if isinstance(name, str) and isinstance(method, str) and name.strip() and method.strip()}
+                        if isinstance(raw_aggs, dict) else {})
+        return cls(keys=list(dict.fromkeys(keys)), aggregations=aggregations)
+
+
 # ---------------------------------------------------------------- 源文件读取
 
 
@@ -319,6 +366,7 @@ class MergeProfile:
     source: SourceRule = field(default_factory=SourceRule)
     columns: list[ColumnSpec] = field(default_factory=list)
     dedupe: DedupeRule = field(default_factory=lambda: DedupeRule(enabled=False))
+    group: GroupRule = field(default_factory=GroupRule)
     subtotal: SubtotalRule = field(default_factory=SubtotalRule)
     trim_text: bool = True
     drop_empty_rows: bool = True
@@ -333,6 +381,7 @@ class MergeProfile:
             source=SourceRule.from_dict(data.get("source")),
             columns=[ColumnSpec.from_dict(c) for c in data.get("columns", [])],
             dedupe=DedupeRule.from_dict(data.get("dedupe")),
+            group=GroupRule.from_dict(data.get("group")),
             subtotal=SubtotalRule.from_dict(data.get("subtotal")),
             trim_text=bool(data.get("trimText", True)),
             round_integers=bool(data.get("roundIntegers", False)),
@@ -346,6 +395,7 @@ class MergeProfile:
             "source": asdict(self.source),
             "columns": [c.to_dict() for c in self.columns],
             "dedupe": asdict(self.dedupe),
+            "group": asdict(self.group),
             "subtotal": asdict(self.subtotal),
             "trimText": self.trim_text,
             "roundIntegers": self.round_integers,
